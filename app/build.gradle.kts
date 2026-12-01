@@ -11,8 +11,8 @@ android {
         applicationId = "com.vmharvest.agent"
         minSdk = 30          // takeScreenshot 需要 API 30+
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     buildTypes {
@@ -40,6 +40,7 @@ android {
 }
 
 dependencies {
+    implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     implementation("androidx.core:core-ktx:1.15.0")
     // Material 3 组件库（View 版，不是 Compose）：
     // MaterialButton / MaterialCardView / TextInputLayout / MaterialToolbar 都在这里

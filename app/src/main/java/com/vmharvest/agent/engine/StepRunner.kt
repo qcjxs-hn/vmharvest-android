@@ -25,6 +25,7 @@ class StepRunner(
     /** `relaunch` 动作要的执行器，由引擎注入（它才知道怎么拉起游戏）。 */
     private val relaunch: (() -> Unit)? = null,
     private val onShot: (String, String, String) -> Unit = { _, _, _ -> },
+    private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
 ) {
 
     companion object {
@@ -376,9 +377,9 @@ class StepRunner(
 
     private fun shot(step: Step): Outcome {
         if (step.match != null && locate(step) == null) return missing(step)
-        val png = session.screencap()
+        val png = decisions.frame(session::stopped, session::screencap)
         val name = step.shotName.ifBlank { "${step.name}.png" }
-        val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height)
+        val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height, decisions)
         recordShot(name, file, step)
         log("截图已保存：$name（${file.length() / 1024} KB）")
         return Outcome(step.name, true, shot = file, category = step.category)
@@ -404,9 +405,9 @@ class StepRunner(
 
         for (index in 1..step.scrollMax) {
             if (session.stopped()) return Outcome(step.name, false, reason = "cancel_requested")
-            val png = session.screencap()
+            val png = decisions.frame(session::stopped, session::screencap)
             val name = template.replace("{n}", index.toString().padStart(2, '0'))
-            val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height)
+            val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height, decisions)
             recordShot(name, file, step)
             saved += name
             log("截图 ${index}：$name（${file.length() / 1024} KB）")

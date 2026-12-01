@@ -18,7 +18,8 @@ internal class ClaimCancellation(private val taskId: String, initiallyCancelled:
 }
 
 /** The private per-run journal is written before any manifest goes on the wire. */
-internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.Claim) {
+internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.Claim,
+                            val decisions: CaptureDecisions = CaptureDecisions()) {
     val photos = File(dir, "photos")
     private val index = File(dir, "shots.json")
     private val pending = File(dir, "manifest.json")
@@ -139,8 +140,8 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             9001 -> Regex("(?:0[0-9]|1[0-9]|2[0-5])_[a-z0-9_]+\\.png")
             else -> Regex("[0-9]{2}_[a-z0-9_]+\\.png")
         }
-        var missingCategory = false
-        var lostFile = false
+        var lostFiles = 0
+        var missingCategories = 0
         selected.forEachIndexed { i, category ->
             val files = JSONArray()
             var serial = 1
@@ -161,7 +162,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
                     }
                     digest.digest().joinToString("") { "%02x".format(it) } to contentMd5.digest().joinToString("") { "%02x".format(it) }
                 } catch (e: Exception) {
-                    lostFile = true
+                    lostFiles++
                     log("已登记的图片无法读取：$name")
                     continue
                 }
@@ -176,19 +177,22 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
                 files.put(wire)
                 images.put(wire)
             }
-            if (files.length() == 0) missingCategory = true
+            if (files.length() == 0) missingCategories++
             val entry = JSONObject().put("files", files).put("status", if (files.length() > 0) "success" else "not_run")
             if (files.length() == 0) entry.put("reason", stopReason.ifBlank { "no_category_image" })
             categories.put(category, entry)
             jian4.put(JSONObject(entry.toString()).put("name", category))
         }
-        val allCaptured = captureStatus == "success" && stopReason.isEmpty() && !missingCategory && !lostFile && names.isNotEmpty()
+        val executionComplete = captureStatus == "success" && stopReason.isEmpty()
+        val errors = missingCategories + lostFiles + if (executionComplete) 0 else 1
+        val outcome = decisions.delivery(names.size, executionComplete, errors)
+        val allCaptured = outcome == 2
         val checkpoint = claim.gameId == 9004 && claim.captureOnly && allCaptured
         val reason = when {
             checkpoint -> ""
             stopReason.isNotBlank() -> stopReason
-            lostFile -> "image_read_failed"
-            unmapped.isNotEmpty() && missingCategory -> "category_mapping_missing"
+            lostFiles > 0 -> "image_read_failed"
+            unmapped.isNotEmpty() && missingCategories > 0 -> "category_mapping_missing"
             allCaptured -> "cleanup_unverified"
             else -> "capture_incomplete"
         }
@@ -204,7 +208,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             put("category_results", categories)
             put("data", JSONObject().put("content", JSONObject().put("images", images).put("propertyValues", JSONArray())))
             put("capture_execution_status", if (allCaptured) "completed" else "aborted")
-            put("capture_outcome", if (allCaptured) (if (claim.gameId == 9001) "complete" else "success") else if (names.isNotEmpty()) "partial" else "failed")
+            put("capture_outcome", if (allCaptured) (if (claim.gameId == 9001) "complete" else "success") else if (outcome == 1) "partial" else "failed")
             put("capture_stop_reason", if (allCaptured) "" else reason)
             put("server_name", claim.config.optString("server_name"))
             put("index", claim.config.optInt("role_slot", 1))
@@ -235,14 +239,26 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             return missing
         }
         var missing = reconcile()
-        for (attempt in 1..2) {
-            if (missing.isEmpty()) break
-            for (name in missing) {
+        val failures = mutableMapOf<String, Exception>()
+        val attempts = mutableMapOf<String, Int>()
+        val exhausted = mutableSetOf<String>()
+        for (round in 1..3) {
+            val send = missing.filter { name ->
+                val count = attempts[name] ?: 0
+                if (count != 0 && name !in exhausted && !decisions.retryUpload(count, failures[name])) exhausted.add(name)
+                name !in exhausted
+            }
+            if (send.isEmpty()) break
+            for (name in send) {
+                val attempt = (attempts[name] ?: 0) + 1
+                attempts[name] = attempt
                 try {
                     val image = File(photos, paths.optString(name))
                     require(image.canonicalFile.toPath().startsWith(photos.canonicalFile.toPath()))
                     client.uploadObject(claim.taskId, claim.runToken, name, image)
+                    failures.remove(name)
                 } catch (e: Exception) {
+                    failures[name] = e
                     log("第 $attempt 次上传 $name 失败：${e.javaClass.simpleName}")
                 }
             }

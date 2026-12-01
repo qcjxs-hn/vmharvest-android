@@ -33,6 +33,7 @@ def compile_probe(root, out):
                     "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-reflect", "-no-stdlib",
                     "-jvm-target", "17", "-classpath", cp, "-d", str(out),
                     str(sources / "DispatcherClient.kt"), str(sources / "ClaimDelivery.kt"), str(sources / "ClaimFinalizer.kt"),
+                    str(sources / "CaptureProgram.kt"), str(sources / "CaptureDecisions.kt"),
                     str(root / "probe/ClaimDeliveryProbe.kt")], check=True)
     return ["java", "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-cp", cp, "com.vmharvest.agent.ClaimDeliveryProbeKt"]
 

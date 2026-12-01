@@ -34,6 +34,7 @@ class CaptureEngine(
      * 步骤如实报 `vision_not_configured`（对齐桌面的 `session.vision`）。
      */
     private val vision: com.vmharvest.agent.VisionClient? = null,
+    private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
 ) {
 
     companion object {
@@ -128,6 +129,7 @@ class CaptureEngine(
             guard = guard,
             relaunch = { relaunchForGuard(flowName) },
             onShot = onShot,
+            decisions = decisions,
         )
         val outcomes = try {
             runner.run(steps)

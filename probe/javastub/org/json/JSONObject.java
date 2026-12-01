@@ -16,6 +16,15 @@ public class JSONObject {
     public boolean has(String name) { return map.containsKey(name); }
 
     public Object opt(String name) { return map.get(name); }
+    public Object get(String name) {
+        if (!map.containsKey(name)) throw new JSONException("missing " + name);
+        return map.get(name);
+    }
+    public JSONArray getJSONArray(String name) {
+        JSONArray result = optJSONArray(name);
+        if (result == null) throw new JSONException("not an array: " + name);
+        return result;
+    }
 
     public JSONObject optJSONObject(String name) {
         Object v = map.get(name);
@@ -79,6 +88,10 @@ public class JSONObject {
         return v;
     }
 
+    public JSONObject put(String name, boolean value) { return put(name, Boolean.valueOf(value)); }
+    public JSONObject put(String name, int value) { return put(name, Integer.valueOf(value)); }
+    public JSONObject put(String name, long value) { return put(name, Long.valueOf(value)); }
+    public JSONObject put(String name, double value) { return put(name, Double.valueOf(value)); }
     public JSONObject put(String name, Object value) {
         map.put(name, value);
         return this;

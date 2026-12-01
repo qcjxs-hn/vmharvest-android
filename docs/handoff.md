@@ -265,3 +265,9 @@ app 会自动在 base 后补 `/releases`，所以填到端口就行。
   这种草稿流程去跑。
 * 结果里的 `logout_completed` / `credentials_cleared` 仍是 `false`（还没做退出清理），
   所以 9004 现阶段最多只能报 `partial`，报 `success` 会被调度器拒收。
+
+## 采集 App 自身更新
+
+原应用 `com.vmharvest.agent` 从 0.3.0（versionCode 3）起支持软件更新。首次用原应用签名覆盖安装后，回到主界面会自动检查。也可点击「检查软件更新」。有新版时，点击版本按钮下载，然后按 Android 系统提示确认覆盖安装。采集、回传或清理尚在进行时，界面会提示稍后重试。
+
+「软件版本服务」指向版本服务器根地址，Android 模拟器默认使用 `http://10.0.2.2:19011`。发布端使用 `android` 组件，APK 使用相同包名与签名证书、递增的 versionCode，清单版本须与 APK 的 versionName 一致。软件清单使用发布机的软件 Ed25519 密钥签名。

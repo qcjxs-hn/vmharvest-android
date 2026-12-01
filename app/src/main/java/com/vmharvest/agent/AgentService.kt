@@ -56,6 +56,20 @@ class AgentService : Service() {
         private val claimLock = java.util.concurrent.locks.ReentrantLock()
         @Volatile var taskActive: Boolean = false
             private set
+        @Volatile private var retryingClaim = false
+
+        /** 同一把锁覆盖领单、采集、交付和更新会话提交。 */
+        internal fun commitSoftwareWhenIdle(root: File, commit: () -> Unit) {
+            check(claimLock.tryLock()) { "调度器或采集正在工作，请稍后重试" }
+            try {
+                val receipts = File(root, "claim-receipts")
+                val photos = File(root, "pending-captures")
+                check(!taskActive && !retryingClaim &&
+                    (!receipts.exists() || receipts.list()?.isEmpty() == true) &&
+                    (!photos.exists() || photos.list()?.isEmpty() == true)) { "上单仍在采集、交付或等待清理，请稍后更新" }
+                commit()
+            } finally { claimLock.unlock() }
+        }
 
         private fun clientFor(config: AppConfig): DispatcherClient {
             check(config.deviceToken.length >= 16) { "设备令牌未设置" }
@@ -194,16 +208,17 @@ class AgentService : Service() {
                     if (finalizer.recover() != null) retry = null
                     val pending = finalizer.pending()
                     if (pending != null) retry = null
-                    val ready = pending == null && canClaim()
+                    val installingSoftware = SoftwareInstall.pending(this)
+                    val ready = !installingSoftware && pending == null && canClaim()
                     val shouldClaim = try {
-                        val stage = if (pending != null) "cleanup_pending" else if (ready) "idle" else "no_script"
+                        val stage = if (installingSoftware) "updating" else if (pending != null) "cleanup_pending" else if (ready) "idle" else "no_script"
                         val (active, _) = client.heartbeat(stage = stage, ready = ready)
                         ready && active != null
                     } catch (e: DispatcherClient.DispatchException) {
                         if (e.httpStatus != 409 || e.message != "HTTP 409 active_task_recovery_required") throw e
-                        true // The server still owns this session's previous claim.
+                        !installingSoftware // The server still owns this session's previous claim.
                     }
-                    val claim = retry?.second ?: if (shouldClaim && pending == null) client.claim() else null
+                    val claim = if (installingSoftware) null else retry?.second ?: if (shouldClaim && pending == null) client.claim() else null
                     if (claim != null) {
                         taskActive = true
                         retry = client to claim
@@ -221,6 +236,7 @@ class AgentService : Service() {
                     emit("心跳失败（$failures）：$lastError")
                     updateNotification("调度或交付失败：$lastError")
                 } finally {
+                    retryingClaim = retry != null
                     taskActive = false
                     claimLock.unlock()
                 }
@@ -288,11 +304,14 @@ class AgentService : Service() {
      */
     private fun runClaim(client: DispatcherClient, claim: DispatcherClient.Claim) {
         val owner = client.journalId(claim.taskId, claim.runToken)
-        val delivery = ClaimDelivery(File(noBackupFilesDir, "pending-captures/$owner"), claim)
+        val dir = File(noBackupFilesDir, "pending-captures/$owner")
+        val decisions = CaptureProgramStore(noBackupFilesDir).pin(dir, ::emit)
+        val delivery = ClaimDelivery(dir, claim, decisions)
         check(delivery.photos.isDirectory || delivery.photos.mkdirs()) { "无法创建任务图片目录" }
         val cancel = ClaimCancellation(claim.taskId, claim.cancelRequested)
         val active = java.util.concurrent.atomic.AtomicBoolean(true)
         val stage = java.util.concurrent.atomic.AtomicReference("capturing")
+        emit("本单采集引擎 ${decisions.version}")
         fun heartbeat() {
             try {
                 cancel.observe(client.heartbeat(stage = stage.get(), ready = false, taskId = claim.taskId))
@@ -368,6 +387,7 @@ class AgentService : Service() {
                 VisionClient(visionSettings) { emit("  $it") }
             } else null
             CaptureEngine(
+                decisions = delivery.decisions,
                 script = script,
                 channel = channel,
                 root = rootShell,

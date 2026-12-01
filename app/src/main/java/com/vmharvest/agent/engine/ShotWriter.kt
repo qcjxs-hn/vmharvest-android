@@ -11,6 +11,7 @@ import kotlin.math.roundToInt
 /** Write only completed business screenshots into the task directory. */
 internal fun saveShot(
     directory: File, name: String, png: ByteArray, regions: ShotRegions, refWidth: Int, refHeight: Int,
+    decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
 ): File {
     val root = directory.canonicalFile
     val file = File(root, name).canonicalFile
@@ -21,7 +22,7 @@ internal fun saveShot(
     try {
         temp.outputStream().use { stream ->
             if (regions.crop == null && regions.masks.isEmpty()) stream.write(png)
-            else writeProcessedShot(stream, png, regions, refWidth, refHeight)
+            else writeProcessedShot(stream, png, regions, refWidth, refHeight, decisions)
         }
         Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         return file
@@ -32,6 +33,7 @@ internal fun saveShot(
 
 private fun writeProcessedShot(
     output: OutputStream, png: ByteArray, regions: ShotRegions, refWidth: Int, refHeight: Int,
+    decisions: com.vmharvest.agent.CaptureDecisions,
 ) {
     val options = BitmapFactory.Options().apply { inMutable = true; inPreferredConfig = Bitmap.Config.ARGB_8888 }
     val original = requireNotNull(BitmapFactory.decodeByteArray(png, 0, png.size, options)) { "无法解析截图" }
@@ -47,7 +49,7 @@ private fun writeProcessedShot(
             bitmap = requireNotNull(frame.copy(Bitmap.Config.ARGB_8888, true))
             if (frame !== original) frame.recycle()
         }
-        val radius = (10.0 * original.width / 720).roundToInt().coerceAtLeast(3)
+        val radius = decisions.maskRadius(original.width, (10.0 * original.width / 720).roundToInt().coerceAtLeast(3))
         for (mask in regions.masks) {
             val area = mask.toPixels(crop?.width ?: refWidth, crop?.height ?: refHeight, bitmap.width, bitmap.height)
             val pixels = IntArray(area.width * area.height)

@@ -68,6 +68,10 @@ class AppConfig(private val context: Context) {
         get() = prefs.getString("script_base_url", DEFAULT_SCRIPT_BASE) ?: DEFAULT_SCRIPT_BASE
         set(value) = prefs.edit().putString("script_base_url", value.trim().trimEnd('/')).apply()
 
+    var softwareBaseUrl: String
+        get() = prefs.getString("software_base_url", DEFAULT_SOFTWARE_BASE) ?: DEFAULT_SOFTWARE_BASE
+        set(value) = prefs.edit().putString("software_base_url", value.trim().trimEnd('/')).apply()
+
     /** 开机自启（无人值守的默认姿态）。 */
     var autoStartOnBoot: Boolean
         get() = prefs.getBoolean("auto_start_on_boot", true)
@@ -141,15 +145,21 @@ class AppConfig(private val context: Context) {
         const val DEFAULT_BASE = "http://10.0.2.2:19000/internal/mobile"
         // 模拟器上的首次配置指向独立版本服务；已保存的发布地址优先。
         const val DEFAULT_SCRIPT_BASE = "http://10.0.2.2:19011"
+        const val DEFAULT_SOFTWARE_BASE = "http://10.0.2.2:19011"
         /** OCR 服务：跟调度器同一台机器，8000 端口。 */
         const val DEFAULT_OCR_URL = "http://10.0.2.2:8000"
         /**
-         * 视觉检测服务：和 OCR 同一个地址。
+         * 视觉检测服务：**8020**，不再是 OCR 那个 8000。
          *
-         * 引擎那边的远程协议也是 `POST {base}/detect`，同一台机器同一个端口，
-         * 所以默认值直接复用——用户不用再填一遍。
+         * 以前这里直接等于 `DEFAULT_OCR_URL`，图省事认为"同一台机器同一个端口"。
+         * 但两个服务同时跑时会撞：视觉服务若绑 127.0.0.1:8000，而 OCR 绑
+         * 0.0.0.0:8000，Windows 允许同时 Listen，可**发往 127.0.0.1 的连接只认
+         * 更具体的绑定**——所有本机 OCR 请求都被视觉服务截走，OCR 路由一律 404，
+         * 而 /health 还返回 200（是视觉服务的健康信息），表现成"OCR 莫名失败"。
+         *
+         * 分开端口之后两边互不干扰，也省得用户以为"填一个地址两个功能都通"。
          */
-        const val DEFAULT_VISION_URL = DEFAULT_OCR_URL
+        const val DEFAULT_VISION_URL = "http://10.0.2.2:8020"
         const val DEFAULT_DEVICE = "mhxzx-phone-01"
         const val DEFAULT_GAME = "com.pwrd.mzlite.laohu"
         const val DEFAULT_ACTIVITY = "com.pwrd.mzlite.GameUnityPlayerActivity"

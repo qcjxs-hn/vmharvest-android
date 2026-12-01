@@ -120,9 +120,9 @@ class RootShell(private val captureCache: File) {
             }
             // 有些 ROM 的 su 无法写入应用私有目录，可以直接从二进制管道收图。
             val streamed = run("screencap", "-p")
-            check(streamed.ok && completePng(streamed.stdout)) {
-                "screencap 未返回完整 PNG（文件模式 ${saved.code}，管道模式 ${streamed.code}）"
-            }
+            if (!streamed.ok || !completePng(streamed.stdout)) throw FrameUnavailable(
+                saved.ok || streamed.ok || saved.code == 124 || streamed.code == 124,
+                "screencap 未返回完整 PNG（文件模式 ${saved.code}，管道模式 ${streamed.code}）")
             return streamed.stdout
         } finally {
             file.delete()

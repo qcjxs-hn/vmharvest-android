@@ -52,6 +52,8 @@ class MainActivity : Activity() {
     private lateinit var scriptBadge: TextView
     private lateinit var ocrBadge: TextView
     private lateinit var cleanupButton: MaterialButton
+    private lateinit var softwareUpdate: SoftwareUpdate
+    private lateinit var engineUpdate: SoftwareUpdate
     private var submittingCleanup = false
     private val refreshCleanup = Runnable { refreshCleanupButton() }
 
@@ -61,6 +63,7 @@ class MainActivity : Activity() {
     private lateinit var packageInput: LinearLayout
     private lateinit var gameKeyInput: LinearLayout
     private lateinit var scriptInput: LinearLayout
+    private lateinit var softwareInput: LinearLayout
     private lateinit var ocrInput: LinearLayout
     private lateinit var visionInput: LinearLayout
     private lateinit var autoBootBox: MaterialCheckBox
@@ -162,6 +165,11 @@ class MainActivity : Activity() {
         cleanupButton = Ui.outlinedButton(this, "确认上单账号已清理") { reviewCleanup() }
         cleanupButton.visibility = View.GONE
         controls.add(cleanupButton)
+        val update = Ui.outlinedButton(this, "检查软件更新") { softwareUpdate.click() }
+        softwareUpdate = SoftwareUpdate(this, update)
+        val engineButton = Ui.outlinedButton(this, "检查采集引擎更新") { engineUpdate.click() }
+        engineUpdate = SoftwareUpdate(this, engineButton, UpdateComponent.CAPTURE_ENGINE)
+        controls.add(Ui.buttonRow(this, update, engineButton))
         Ui.addCard(page, controls)
 
         // 连接配置
@@ -255,6 +263,7 @@ class MainActivity : Activity() {
         packageInput = Ui.inputField(this, "游戏包名", appConfig.gamePackage)
         gameKeyInput = Ui.inputField(this, "游戏脚本标识", appConfig.gameKey, "Studio 发布时的游戏标识")
         scriptInput = Ui.inputField(this, "脚本发布地址", appConfig.scriptBaseUrl, "自动补 /releases")
+        softwareInput = Ui.inputField(this, "软件版本服务", appConfig.softwareBaseUrl, "默认使用 19011 端口")
         ocrInput = Ui.inputField(this, "OCR 服务地址", appConfig.ocrUrl, "判断主界面 / 关弹窗靠它")
         visionInput = Ui.inputField(this, "视觉检测地址", appConfig.visionUrl, "图像模型的 /detect 服务，留空则不启用")
         autoBootBox = MaterialCheckBox(this).apply {
@@ -263,7 +272,7 @@ class MainActivity : Activity() {
             isChecked = appConfig.autoStartOnBoot
         }
 
-        listOf(baseInput, deviceInput, tokenInput, gameKeyInput, packageInput, scriptInput, ocrInput, visionInput, autoBootBox)
+        listOf(baseInput, deviceInput, tokenInput, gameKeyInput, packageInput, scriptInput, softwareInput, ocrInput, visionInput, autoBootBox)
             .forEach { configCard.add(it) }
         classifyBox = MaterialCheckBox(this).apply {
             text = "本地分类已采业务截图"
@@ -314,7 +323,7 @@ class MainActivity : Activity() {
     private fun toggleConfig(expand: Boolean? = null) {
         val show = expand ?: (baseInput.visibility != View.VISIBLE)
         val visibility = if (show) View.VISIBLE else View.GONE
-        listOf<View>(baseInput, deviceInput, tokenInput, gameKeyInput, packageInput, scriptInput, ocrInput, visionInput, autoBootBox,
+        listOf<View>(baseInput, deviceInput, tokenInput, gameKeyInput, packageInput, scriptInput, softwareInput, ocrInput, visionInput, autoBootBox,
             classifyBox, importClassifier, classifierFormat)
             .forEach { it.visibility = visibility }
         configToggle.text = if (show) "连接配置（收起）" else "连接配置（展开）"
@@ -324,6 +333,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        softwareUpdate.resumed()
+        engineUpdate.resumed()
         AgentService.listener = { line -> runOnUiThread {
             append(line)
             cleanupButton.removeCallbacks(refreshCleanup)
@@ -338,6 +349,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        softwareUpdate.paused()
         AgentService.listener = null
         cleanupButton.removeCallbacks(refreshCleanup)
         super.onPause()
@@ -504,6 +516,9 @@ class MainActivity : Activity() {
         appConfig.gamePackage = Ui.textOf(packageInput)
         appConfig.gameKey = key
         appConfig.scriptBaseUrl = Ui.textOf(scriptInput)
+        appConfig.softwareBaseUrl = Ui.textOf(softwareInput)
+        softwareUpdate.resumed()
+        engineUpdate.resumed()
         appConfig.ocrUrl = Ui.textOf(ocrInput)
         // 视觉地址留空 = 本地兜底值也不会被用上（VisionSettings 只在推送里带地址时启用）
         appConfig.visionUrl = Ui.textOf(visionInput).ifBlank { AppConfig.DEFAULT_VISION_URL }

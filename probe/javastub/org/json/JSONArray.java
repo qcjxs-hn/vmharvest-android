@@ -5,6 +5,10 @@ import java.util.List;
 
 /** 离线校验用的最小 JSONArray 实现。 */
 public class JSONArray {
+    public Object get(int i) {
+        if (i < 0 || i >= values.size()) throw new JSONException("array index out of range");
+        return values.get(i);
+    }
     final List<Object> values;
 
     public JSONArray() { this.values = new ArrayList<>(); }
