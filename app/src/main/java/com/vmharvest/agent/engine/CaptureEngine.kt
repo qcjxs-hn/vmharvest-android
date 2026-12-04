@@ -69,8 +69,9 @@ class CaptureEngine(
             return Result("failed", emptyMap(), emptyMap(), reason, emptyList())
         }
 
-        channel.connect()
+        channel.connect(script.inputMode)
         channel.setReference(script.game.width, script.game.height)
+        log("输入通道：${channel.inputChannelName}（脚本要求 ${script.inputMode.wire}）")
 
         session = Session(
             root = root,

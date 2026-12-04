@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.util.Log
 import com.vmharvest.agent.engine.CaptureEngine
 import com.vmharvest.agent.engine.DeviceChannel
+import com.vmharvest.agent.engine.InputChannels
 import java.io.File
 
 /**
@@ -376,9 +377,19 @@ class AgentService : Service() {
         val script = loaded.script
 
         // 2) 跑引擎
-        val channel = DeviceChannel(rootShell, script.game.width, script.game.height)
+        // 输入通道按脚本 input.mode 选：shell / uinput / sendevent / auto，
+        // 运行期失败会自动降级到 shell。日志里会打出实际生效的通道名。
+        val inputs = InputChannels(rootShell) { emit("  $it") }
+        val channel = DeviceChannel(
+            root = rootShell,
+            referenceWidth = script.game.width,
+            referenceHeight = script.game.height,
+            inputChannels = inputs,
+            log = { emit("  $it") },
+        )
         val review = if (appConfig.classifyBusinessScreenshots) CaptureImageReview.open(this, ::emit) else null
-        return review.use {
+        return try {
+        review.use {
             // 视觉检测：和 OCR 同一套解析（推送优先、本地兜底）。
             // 没开就是 null → 视觉步骤如实报 vision_not_configured。
             val visionSettings = VisionSettings.resolve(loaded.json, appConfig)
@@ -404,6 +415,10 @@ class AgentService : Service() {
                 },
                 vision = vision,
             ).run(selection.name)
+        }
+        } finally {
+            runCatching { channel.close() }
+                .onFailure { emit("释放输入通道失败：${it.javaClass.simpleName}") }
         }
     }
 

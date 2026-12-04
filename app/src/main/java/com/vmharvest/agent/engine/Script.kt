@@ -45,6 +45,13 @@ class Script private constructor(
      * 空表示没有这份文件，`by:"press"` 的行为保持不变（把 key 原样发出去）。
      */
     val pressKeys: Map<String, String> = emptyMap(),
+    /**
+     * 脚本要求的输入注入方式（`input.mode`）。
+     *
+     * `shell` / `uinput` / `sendevent` / `auto`，由 studio 侧选择。
+     * 认不出的值按 AUTO 处理，**不报错**——多一个不认识的值不该让流程起不来。
+     */
+    val inputMode: InputMode = InputMode.AUTO,
 ) {
 
     /** 各段数据分别来自哪个文件。 */
@@ -222,7 +229,50 @@ class Script private constructor(
                     launch = if (launchSidecar != null) "launch.json" else "无",
                 ),
                 pressKeys = parsePressKeys(keymapText),
+                inputMode = parseInputMode(root),
             )
+        }
+
+        /**
+         * 解析脚本要求的输入通道。
+         *
+         * **层级要认清**：studio 的 `input` 段装的是两套互不相干的东西
+         * （见 `studio/model.py::InputSetting`）：
+         *
+         * ```json
+         * "input": {"mode": "send", "lock_cursor": true,
+         *           "android": {"mode": "sendevent"}}
+         * ```
+         *
+         * - `input.mode` = **桌面端**点击方式（`auto` / `send` / `post`），
+         *   讲的是 Win32 SendInput 还是 PostMessage，和手机无关；
+         * - `input.android.mode` = **app** 该用哪条注入通道
+         *   （`auto` / `shell` / `sendevent` / `uinput`）。
+         *
+         * 早先的实现直接读 `input.mode`，于是设备上这份
+         * `{"mode":"send", "lock_cursor":true}` 被当作"认不出的值"静默降级成
+         * auto——看着能跑，实际从来没用上脚本要的通道。
+         *
+         * 没写 `android` 段时按 AUTO（这也是 studio 的默认：默认不写出去，
+         * 老脚本保持原文不变）。
+         */
+        private fun parseInputMode(root: JSONObject): InputMode {
+            val section = root.optJSONObject("input") ?: return InputMode.AUTO
+            val android = section.optJSONObject("android")
+            val arm = android ?: section
+            val raw = arm.optString("mode").trim()
+            if (raw.isEmpty()) return InputMode.AUTO
+            if (InputMode.isDesktopOnly(raw)) {
+                // 只有桌面值可选 → 这份脚本没指定 app 通道，用默认。
+                // send/post 是正常取值，不报 warning。
+                return InputMode.AUTO
+            }
+            val mode = InputMode.of(raw)
+            if (mode == null) {
+                Log.w(TAG, "input.android.mode=$raw 不认识，按 auto 处理")
+                return InputMode.AUTO
+            }
+            return mode
         }
 
         /**

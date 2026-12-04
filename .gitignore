@@ -39,4 +39,7 @@ __pycache__/
 # probe/ 下的源码和脚本要进仓库（离线校验器靠它们跑），
 # 但截图、临时产物不进——这些是调试时随手存的。
 probe/*.png
+probe/*/**/*.png
+probe/shots/
+probe/script-pull/
 probe/javastub/**/*.class

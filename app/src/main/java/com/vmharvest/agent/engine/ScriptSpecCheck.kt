@@ -37,6 +37,9 @@ object ScriptSpecCheck {
         checkPressKeysLoaded()
         checkPressKeysAbsentKeepsOldBehaviour()
         checkShotRegions()
+        // studio input.android.mode 契约
+        checkAndroidInputModeRead()
+        checkDesktopOnlyFallsBackToAuto()
 
         println("通过 $passed 项，失败 ${failures.size} 项")
         failures.forEach { println("  ✗ $it") }
@@ -374,6 +377,55 @@ object ScriptSpecCheck {
         expect("§5.3-2 无表时 pressKeys 为空", script.pressKeys.isEmpty(), "${script.pressKeys}")
         val broken = Script.parse(flowJson(), keymapText = "{不是json")
         expect("§5 坏表被忽略不抛异常", broken.pressKeys.isEmpty())
+    }
+
+    // --- 输入通道（studio input.android.mode 契约）-------------------------
+
+    private fun flowWithInput(input: String): String = """
+        {
+          "schema": 2,
+          "game": {"key":"mhxzx","name":"x","package":"com.pwrd.mzlite.laohu",
+                   "activity":"a","width":720,"height":1280},
+          "keymap": {},
+          "blocks": {},
+          "flows": {"full": {"label":"全量","blocks":[]}},
+          "dismiss": [],
+          "input": $input
+        }
+    """.trimIndent()
+
+    /** studio 明确选了 Android 通道时，必须读到 `input.android.mode`。 */
+    private fun checkAndroidInputModeRead() {
+        val script = Script.parse(flowWithInput("""{"mode":"send","lock_cursor":true,"android":{"mode":"sendevent"}}"""))
+        expect(
+            "input.android.mode=sendevent 生效（不被 input.mode=send 盖掉）",
+            script.inputMode == InputMode.SENDEVENT,
+            "实际 ${script.inputMode}",
+        )
+        val shell = Script.parse(flowWithInput("""{"mode":"post","android":{"mode":"shell"}}"""))
+        expect("input.android.mode=shell 生效", shell.inputMode == InputMode.SHELL, "实际 ${shell.inputMode}")
+        val uinput = Script.parse(flowWithInput("""{"android":{"mode":"uinput"}}"""))
+        expect("只有 android 段时 uinput 生效", uinput.inputMode == InputMode.UINPUT, "实际 ${uinput.inputMode}")
+    }
+
+    /**
+     * 两个反例，说明"层级搞错"会怎样：
+     * 设备上现存的就是 `{"mode":"send","lock_cursor":true}`——只有桌面值，
+     * 没写 android 段，这必须落到 default，而不是被猜成 shell。
+     */
+    private fun checkDesktopOnlyFallsBackToAuto() {
+        val legacy = Script.parse(flowWithInput("""{"mode":"send","lock_cursor":true}"""))
+        expect(
+            "只有桌面 mode=send 时按 auto（不瞎猜成 shell）",
+            legacy.inputMode == InputMode.AUTO,
+            "实际 ${legacy.inputMode}",
+        )
+        val post = Script.parse(flowWithInput("""{"mode":"post"}"""))
+        expect("只有桌面 mode=post 时按 auto", post.inputMode == InputMode.AUTO, "实际 ${post.inputMode}")
+        val none = Script.parse(flowJson())
+        expect("完全没 input 段时按 auto", none.inputMode == InputMode.AUTO, "实际 ${none.inputMode}")
+        val junk = Script.parse(flowWithInput("""{"android":{"mode":"telepathy"}}"""))
+        expect("android.mode 写错时按 auto 且不崩", junk.inputMode == InputMode.AUTO, "实际 ${junk.inputMode}")
     }
 
     /** 造一份最小 flow.json，`blocks` 和 `flowBlocks` 是 JSON 片段。 */
