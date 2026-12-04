@@ -53,10 +53,10 @@ class InputChannels(
         val ordered: MutableList<InputChannel> = mutableListOf()
         when (mode) {
             InputMode.SHELL -> Unit
-            InputMode.UINPUT -> ordered.add(UinputInputChannel(root))
+            InputMode.UINPUT -> ordered.add(uinputChannel())
             InputMode.SENDEVENT -> probeTouch()?.let { ordered.add(SendeventInputChannel(root, it)) }
             InputMode.AUTO -> {
-                ordered.add(UinputInputChannel(root))
+                ordered.add(uinputChannel())
                 probeTouch()?.let { ordered.add(SendeventInputChannel(root, it)) }
             }
         }
@@ -65,7 +65,20 @@ class InputChannels(
         for (channel in ordered) {
             val available = runCatching { channel.isAvailable() }.getOrDefault(false)
             if (!available) {
-                if (channel !== shell) log("输入通道 ${channel.name} 不可用，跳过")
+                if (channel !== shell) {
+                    val why = (channel as? UinputInputChannel)?.lastError
+                    log("输入通道 ${channel.name} 不可用${if (why.isNullOrBlank()) "" else "（$why）"}，跳过")
+                }
+                continue
+            }
+            // 有副作用的通道要在这里真正建起来，建不起来就继续往下试
+            val connected = runCatching { channel.connect() }.getOrDefault(false)
+            if (!connected) {
+                if (channel !== shell) {
+                    val why = (channel as? UinputInputChannel)?.lastError
+                    log("输入通道 ${channel.name} 建立失败${if (why.isNullOrBlank()) "" else "（$why）"}，跳过")
+                }
+                runCatching { channel.close() }
                 continue
             }
             if (active.name != channel.name) {
@@ -78,6 +91,33 @@ class InputChannels(
         }
         active = shell
         return shell.name
+    }
+
+    /**
+     * uinput 通道需要屏幕尺寸来定触摸范围。
+     *
+     * 分辨率读一次就缓存——`wm size` 每次要起进程，不值得反复问。
+     * 同一个实例复用到 [close] 为止，避免建设备/销毁设备来回折腾。
+     */
+    private var uinput: UinputInputChannel? = null
+
+    private fun uinputChannel(): UinputInputChannel {
+        uinput?.let { return it }
+        val size = screenSize() ?: (720 to 1280)
+        val channel = UinputInputChannel(root, size.first, size.second)
+        uinput = channel
+        return channel
+    }
+
+    private var cachedSize: Pair<Int, Int>? = null
+
+    private fun screenSize(): Pair<Int, Int>? {
+        cachedSize?.let { return it }
+        val text = runCatching { root.run("wm", "size").text }.getOrNull() ?: return null
+        val match = Regex("""(\d+)x(\d+)""").find(text) ?: return null
+        val size = match.groupValues[1].toInt() to match.groupValues[2].toInt()
+        cachedSize = size
+        return size
     }
 
     private fun probeTouch(): SendeventInputChannel.Companion.TouchDevice? =
@@ -131,6 +171,9 @@ class InputChannels(
     /** 一次任务结束：释放资源，重置降级标记（下个任务重新按脚本选）。 */
     fun close() {
         runCatching { active.close() }
+        // 被跳过但可能已经建设备的通道也要收掉，否则系统里会残留虚拟输入设备
+        runCatching { uinput?.close() }
+        uinput = null
         active = shell
         degraded = false
         failureStreak = 0

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    仅 debug 变体：注册一个可外部触发的输入通道自检入口。
+
+    为什么需要它：uinput 能否工作取决于运行期条件（/dev/uinput 权限、
+    内核是否接受 UI_DEV_SETUP），这些只有在 app 自己的进程里跑一遍
+    才作数。用 adb shell 在外面测不算数，进程身份和权限位都不同。
+
+    触发方式见 DebugInputProbe 的注释。结果写在 logcat，tag 为
+    vmharvest-probe。release 包不包含这个组件。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".DebugInputProbe"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.vmharvest.agent.DEBUG_INPUT_PROBE" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -11,9 +11,32 @@ android {
         applicationId = "com.vmharvest.agent"
         minSdk = 30          // takeScreenshot 需要 API 30+
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
+
+        // uinput 注入通道要进原生层：Java 发不了 ioctl，
+        // 而 /dev/uinput 的权限位里没有 app 的 gid。
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_STL=none"
+                cFlags += "-O2"
+            }
+        }
+        ndk {
+            // 只打包真机/模拟器都用的两个 ABI：armeabi-v7a 已不在支持范围
+            // （脚本依赖的是 arm64 与 x86_64 设备）。
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    ndkVersion = "27.2.12479018"
 
     buildTypes {
         release {

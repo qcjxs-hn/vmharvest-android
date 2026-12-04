@@ -24,6 +24,17 @@ interface InputChannel {
     /** 这次是否真的能干活（探测结果）。 */
     fun isAvailable(): Boolean
 
+    /**
+     * 真正建立通道（有副作用的准备工作）。
+     *
+     * `shell` / `sendevent` 是无状态的，直接返回 true；
+     * `uinput` 要在这里建虚拟设备——这一步有副作用（系统里多一个输入设备），
+     * 所以不能塞进 [isAvailable]。
+     *
+     * @return false 表示建不起来，调用方应降级
+     */
+    fun connect(): Boolean = true
+
     fun tap(x: Int, y: Int): Boolean
 
     fun longPress(x: Int, y: Int, durationMs: Int): Boolean
