@@ -35,7 +35,7 @@ class Script private constructor(
     val launch: LaunchConfig?,
     private val blocks: Map<String, BlockDef>,
     private val flows: Map<String, FlowDef>,
-    private val fragments: Map<String, List<String>>,
+    private val fragments: Map<String, List<FlowItem>>,
     val ocr: JSONObject?,
     /** 这两个文件的来源，展示/排查用。 */
     val sources: Sources = Sources(),
@@ -52,6 +52,8 @@ class Script private constructor(
      * 认不出的值按 AUTO 处理，**不报错**——多一个不认识的值不该让流程起不来。
      */
     val inputMode: InputMode = InputMode.AUTO,
+    val paceLevel: Int = 0,
+    val interaction: Interaction = Interaction(),
 ) {
 
     /** 各段数据分别来自哪个文件。 */
@@ -103,8 +105,9 @@ class Script private constructor(
 
         /** 流程项能覆盖的**全部**参数名（白名单外的直接拒绝，不静默忽略）。 */
         private val OVERRIDE_FIELDS = setOf(
+            "options", "scroll", "steps",
             "text", "region", "score_min", "contains", "timeout", "after_wait",
-            "offset", "value", "file", "duration_ms", "seconds", "key", "masks", "crop",
+            "stage", "stage_route", "offset", "value", "file", "duration_ms", "seconds", "key", "masks", "crop",
         )
 
         /**
@@ -112,13 +115,15 @@ class Script private constructor(
          *
          * 核心边界：**只改参数，不能改动作**。把 `text` 覆盖到 `swipe` 上是配置错误。
          */
-        private val OVERRIDABLE: Map<String, Set<String>> = mapOf(
-            "tap" to setOf("text", "region", "score_min", "contains", "timeout", "after_wait", "offset"),
+        private val OVERRIDABLE: Map<String, Set<String>> = CollectionOps.actions.associateWith { setOf("options") } + mapOf(
+            "tap" to setOf("text", "region", "score_min", "contains", "timeout", "after_wait", "offset", "key"),
             "long_press" to setOf("text", "region", "score_min", "contains", "timeout", "after_wait", "offset"),
             "check" to setOf("text", "region", "score_min", "contains", "timeout", "offset"),
             "shot" to setOf("text", "region", "score_min", "contains", "timeout", "file", "masks", "crop"),
+            "scroll_shots" to setOf("scroll", "after_wait"),
             "swipe" to setOf("duration_ms", "after_wait"),
             "swipe_to" to setOf("duration_ms", "after_wait"),
+            "report_stage" to setOf("stage", "stage_route"),
             "wait" to setOf("seconds"),
             "key" to setOf("key", "after_wait"),
             "input" to setOf("value", "timeout", "after_wait"),
@@ -172,11 +177,11 @@ class Script private constructor(
                 }
             }
 
-            val fragments = mutableMapOf<String, List<String>>()
+            val fragments = mutableMapOf<String, List<FlowItem>>()
             root.optJSONObject("fragments")?.let { obj ->
                 obj.keys().asSequence().toList().forEach { key ->
                     val arr = obj.optJSONArray(key) ?: return@forEach
-                    fragments[key] = (0 until arr.length()).map { arr.optString(it) }
+                    fragments[key] = (0 until arr.length()).flatMap { FlowItem.parse(arr.get(it)) }
                 }
             }
 
@@ -230,7 +235,23 @@ class Script private constructor(
                 ),
                 pressKeys = parsePressKeys(keymapText),
                 inputMode = parseInputMode(root),
+                paceLevel = parsePaceLevel(root),
+                interaction = Interaction.parse(root.optJSONObject("input")),
             )
+        }
+
+        private fun parsePaceLevel(root: JSONObject): Int {
+            val input = root.optJSONObject("input") ?: return 0
+            if (!input.has("pace_level")) return 0
+            val value = when (val raw = input.opt("pace_level")) {
+                is Int -> raw.toLong()
+                is Long -> raw
+                else -> -1L
+            }
+            require(value in 0L..20L) {
+                "input.pace_level 必须是 0 到 20 的整数"
+            }
+            return value.toInt()
         }
 
         /**
@@ -396,10 +417,11 @@ class Script private constructor(
     }
 
     /** `@core` 这类片段引用就地展开成真实的流程项。 */
-    private fun expandFragments(items: List<FlowItem>): List<FlowItem> = items.flatMap { item ->
+    private fun expandFragments(items: List<FlowItem>, parents: Set<String> = emptySet()): List<FlowItem> = items.flatMap { item ->
         if (item.block.startsWith("@")) {
             val fragName = item.block.substring(1)
-            expandFragments((fragments[fragName] ?: emptyList()).map { FlowItem(it) })
+            require(fragName !in parents) { "循环片段 @$fragName" }
+            expandFragments(fragments[fragName].orEmpty(), parents + fragName)
         } else {
             listOf(item)
         }
@@ -407,9 +429,35 @@ class Script private constructor(
 
     /** 一个流程项 → 步骤，并套用它的 `overrides`。 */
     private fun expandCall(call: FlowItem): List<Step> {
-        val expanded = expandOne(call.block, call.label, call.file, call.shotRegions).toMutableList()
-        if (call.overrides.isEmpty()) return expanded
-        return overrideSteps(call, expanded)
+        // 步骤序号只数积木定义中的步骤，不包含 use 前置、确认和自动截图。
+        val stageFields = setOf("stage", "stage_route")
+        val expanded = expandOne(call.block, call.label, call.file, call.shotRegions,
+            call.overrides.filterKeys { it in stageFields || it == "steps" })
+        val flat = call.overrides - stageFields - "steps"
+        val body = if (flat.isEmpty()) expanded else overrideSteps(call.copy(overrides = flat), expanded)
+        val tapIndex = body.indexOfFirst { it.action == "tap" && it.match?.by == "ocr" }
+        require(call.fallbackText.isEmpty() || tapIndex >= 0) { "备用文字需要 OCR 点击步骤" }
+        val configured = body.mapIndexed { index, step ->
+            step.copy(
+                whenMatch = if (index == 0) call.whenMatch ?: step.whenMatch else step.whenMatch,
+                unless = call.unless.takeIf { call.attempts == 1 } ?: step.unless,
+                fallbackText = if (index == tapIndex) call.fallbackText.ifBlank { step.fallbackText } else step.fallbackText,
+                imageGroup = call.imageGroup.ifBlank { step.imageGroup },
+                name = if (body.size == 1 && call.label.isNotBlank()) call.label else step.name,
+            )
+        }
+        if (call.attempts == 1) return configured
+        val key = configured.singleOrNull()
+        require(call.attempts in 2..20 && call.unless != null && key != null &&
+            (key.action == "key" || key.action == "tap" && key.match?.by == "press")) {
+            "多次按键需要单步按键和停止条件 unless"
+        }
+        var rest = emptyList<Step>()
+        for (attempt in call.attempts downTo 1) {
+            rest = listOf(Step(name = "${key.name}（$attempt/${call.attempts}）", action = "branch",
+                match = call.unless, elseSteps = listOf(key) + rest, originBlock = call.block))
+        }
+        return listOf(rest.single().copy(confirmAttempts = call.attempts))
     }
 
     /** 单个积木 → 步骤。对齐 `blocks.py::_expand_one`。 */
@@ -418,6 +466,7 @@ class Script private constructor(
         label: String = "",
         file: String = "",
         shotRegions: ShotRegions = ShotRegions(),
+        stepOverrides: Map<String, Any?> = emptyMap(),
     ): List<Step> {
         val block = blocks[name] ?: run {
             Log.w(TAG, "流程引用了不存在的积木：$name")
@@ -432,6 +481,22 @@ class Script private constructor(
 
         // 2) 本体积木的步骤；requires 且首步没有 when 时插入一条"检查"
         val body = block.steps.toMutableList()
+        if (stepOverrides.containsKey("steps")) {
+            val groups = stepOverrides["steps"] as? JSONObject ?: error("overrides.steps 必须是对象")
+            for (key in groups.keys()) {
+                val index = key.toIntOrNull()
+                require(index != null && index in 1..body.size) { "积木 $name 没有第 $key 步" }
+                val group = groups.optJSONObject(key) ?: error("第 $key 步的参数必须是对象")
+                val changes = group.keys().asSequence().associateWith { group.opt(it) }
+                body[index - 1] = overrideSteps(FlowItem(name, overrides = changes), listOf(body[index - 1])).single()
+            }
+        }
+        val stageFields = stepOverrides - "steps"
+        if (stageFields.isNotEmpty()) {
+            val index = body.indexOfFirst { it.action == "report_stage" }
+            require(index >= 0) { "积木 $name 没有上报阶段步骤" }
+            body[index] = overrideSteps(FlowItem(name, overrides = stageFields), listOf(body[index])).single()
+        }
         if (requires != null && (body.isEmpty() || body[0].whenMatch == null)) {
             body.add(
                 0,
@@ -497,17 +562,27 @@ class Script private constructor(
         }
 
         val used = mutableSetOf<String>()
-        val result = body.map { step ->
+        val nested = overrides["steps"] as? JSONObject
+        val result = body.mapIndexed { index, step ->
             var current = step
             val allowed = OVERRIDABLE[current.action].orEmpty()
+            val perStep = nested?.optJSONObject((index + 1).toString())
+            if (perStep != null) for (key in perStep.keys()) {
+                require(key in allowed)
+                current = requireNotNull(applyOne(current, key, perStep.get(key)))
+            }
             for ((key, value) in overrides) {
-                if (key !in allowed) continue
+                if (key !in allowed || key in used) continue
                 current = applyOne(current, key, value) ?: continue
                 used.add(key)
             }
             current
         }
 
+        if (nested != null) {
+            require(nested.keys().asSequence().all { it.toIntOrNull() in 1..body.size })
+            used.add("steps")
+        }
         val missing = overrides.keys - used
         if (missing.isNotEmpty()) {
             val actions = body.map { it.action }.distinct().sorted()
@@ -523,6 +598,12 @@ class Script private constructor(
     /** 应用单个覆盖参数；返回 null 表示这个参数对这一步不适用。 */
     private fun applyOne(step: Step, key: String, value: Any?): Step? {
         // input 要填的值叫 value，与 tap 的 text（要识别的文字）分开
+        if (key == "options") {
+            require(step.action in CollectionOps.actions && value is JSONObject)
+            val merged = JSONObject(step.options?.toString() ?: "{}")
+            value.keys().forEach { k -> merged.put(k, value.get(k)) }
+            return step.copy(options = merged)
+        }
         if (key == "value") {
             if (step.action != "input" && step.action != "input_by_ocr") return null
             return step.copy(inputValue = value?.toString().orEmpty())
@@ -550,8 +631,15 @@ class Script private constructor(
             "timeout" -> step.copy(timeout = (value as? Number)?.toDouble() ?: return null)
             "after_wait" -> step.copy(afterWait = (value as? Number)?.toDouble() ?: return null)
             "duration_ms" -> step.copy(durationMs = (value as? Number)?.toInt() ?: return null)
+            "stage" -> step.copy(stage = value as? String ?: return null)
+            "stage_route" -> step.copy(stageRoute = value as? String ?: return null)
             "seconds" -> step.copy(seconds = (value as? Number)?.toDouble() ?: return null)
-            "key" -> step.copy(key = value?.toString().orEmpty())
+            "key" -> when {
+                step.action == "key" -> step.copy(key = value?.toString().orEmpty())
+                step.match?.by in setOf("key", "press") -> step.copy(match = step.match?.copy(key = value?.toString().orEmpty()))
+                else -> null
+            }
+            "scroll" -> step.withScroll(value as? JSONObject ?: return null)
             "file" -> step.copy(shotName = value?.toString().orEmpty())
             "masks" -> step.copy(shotRegions = step.shotRegions.copy(masks = ShotRegions.rectangles(value)))
             "crop" -> step.copy(shotRegions = step.shotRegions.copy(crop = ShotRegions.rectangle(value)))
@@ -632,6 +720,11 @@ class Script private constructor(
         /** 这一项是否被后续的 `{block:X, disabled:true}` 关掉。 */
         val disabled: Boolean = false,
         val shotRegions: ShotRegions = ShotRegions(),
+        val unless: Match? = null,
+        val whenMatch: Match? = null,
+        val attempts: Int = 1,
+        val imageGroup: String = "",
+        val fallbackText: String = "",
     ) {
         companion object {
             fun parse(raw: Any?): List<FlowItem> = when (raw) {
@@ -646,6 +739,11 @@ class Script private constructor(
                             overrides = parseOverrides(raw.optJSONObject("overrides")),
                             disabled = raw.optBoolean("disabled", false),
                             shotRegions = ShotRegions.parse(raw),
+                            unless = raw.optJSONObject("unless")?.let { Match.parse(it) },
+                            whenMatch = raw.optJSONObject("when")?.let { Match.parse(it) },
+                            attempts = raw.optInt("attempts", 1),
+                            imageGroup = raw.optString("image_group").trim(),
+                            fallbackText = raw.optString("fallback_text").trim(),
                         ),
                     )
                 }

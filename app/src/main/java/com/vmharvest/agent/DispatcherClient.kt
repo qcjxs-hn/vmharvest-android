@@ -172,6 +172,8 @@ class DispatcherClient(
             readTimeout = 120_000
             setRequestProperty("Content-Type", "image/png")
             setRequestProperty("Content-MD5", md5)
+            if (grant.optJSONObject("headers")?.optString("x-oss-object-acl") == "private")
+                setRequestProperty("x-oss-object-acl", "private")
             setFixedLengthStreamingMode(file.length())
             doOutput = true
         }

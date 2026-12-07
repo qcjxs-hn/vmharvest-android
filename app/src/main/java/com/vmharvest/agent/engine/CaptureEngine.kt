@@ -35,6 +35,7 @@ class CaptureEngine(
      */
     private val vision: com.vmharvest.agent.VisionClient? = null,
     private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
+    private val reportStage: ((String) -> Boolean)? = null,
 ) {
 
     companion object {
@@ -70,6 +71,8 @@ class CaptureEngine(
         }
 
         channel.connect(script.inputMode)
+        channel.setInputPace(script.paceLevel, shouldStop)
+        channel.contactMs = if (script.interaction.naturalClick) script.interaction.contactMs else 0
         channel.setReference(script.game.width, script.game.height)
         log("输入通道：${channel.inputChannelName}（脚本要求 ${script.inputMode.wire}）")
 
@@ -80,6 +83,7 @@ class CaptureEngine(
             keymap = script.keymap,
             log = log,
             shouldStop = shouldStop,
+            interaction = script.interaction,
         )
         session.setReference(script.game.width, script.game.height)
         session.dismissRules = script.dismiss
@@ -118,6 +122,7 @@ class CaptureEngine(
             val reason = try { perform(script.mainHintCandidates()) } catch (_: Exception) { "business_action_unavailable" }
             if (reason != null) return Result("failed", emptyMap(), emptyMap(), reason, emptyList())
         }
+        if (steps.none { it.reportsStage() }) reportStage?.invoke("capturing")
         log("执行流程 $flowName：${steps.size} 步")
 
         val guard = FailureGuard(script.failureRules, log)
@@ -126,10 +131,14 @@ class CaptureEngine(
         val runner = StepRunner(
             session = session,
             outputDir = outputDir,
+            flowLoader = script::stepsOf,
+            flowStack = listOf(flowName),
+            checkpointRoot = File(outputDir.parentFile, ".progress/" + CollectionOps.hash(script.game.packageName + "/" + flowName)),
             log = log,
             guard = guard,
             relaunch = { relaunchForGuard(flowName) },
             onShot = onShot,
+            reportStage = reportStage,
             decisions = decisions,
         )
         val outcomes = try {

@@ -40,7 +40,18 @@ class Session(
     val keymap: Map<String, Pair<Int, Int>>,
     private val log: (String) -> Unit,
     private val shouldStop: () -> Boolean,
+    val interaction: Interaction = Interaction(),
 ) {
+    private var lastContact: Pair<Int, Int>? = null
+
+    fun landing(bounds: Rect, region: Rect? = null): Pair<Int, Int> {
+        if (!interaction.naturalClick) return bounds.centerX to bounds.centerY
+        val box = if (region == null) bounds else Rect(maxOf(bounds.left,region.left), maxOf(bounds.top,region.top),
+            minOf(bounds.right,region.right), minOf(bounds.bottom,region.bottom))
+        if (box.width <= 0 || box.height <= 0) return bounds.centerX to bounds.centerY
+        val (x,y) = lastContact ?: return box.centerX to box.centerY
+        return (box.centerX + x.coerceIn(box.left,box.right-1))/2 to (box.centerY + y.coerceIn(box.top,box.bottom-1))/2
+    }
 
     companion object {
         private const val TAG = "vmharvest-session"
@@ -90,7 +101,7 @@ class Session(
 
     /** 截一张图并跑 OCR，更新 [lastBlocks]。 */
     fun observe(): List<OcrClient.Block> {
-        val png = screencap()
+        val png = observationFrame()
         lastFrame = png
         ensureRunning()
         val blocks = if (!ocrEnabled) emptyList() else ocr.recognize(png)
@@ -100,7 +111,8 @@ class Session(
 
     /** 最近一帧原始 PNG，`color` 判据要用。 */
     @Volatile
-    private var lastFrame: ByteArray? = null
+    internal var lastFrame: ByteArray? = null
+        private set
 
     /**
      * 统计 `region` 里亮度 ≥ [threshold] 的像素占比；占比 ≤ [maxRatio] 算命中。
@@ -114,6 +126,7 @@ class Session(
         region: Rect,
         threshold: Int,
         maxRatio: Float,
+        target: Float?, tolerance: Float,
     ): Boolean {
         if (png == null) return false
         val bitmap = runCatching {
@@ -137,7 +150,7 @@ class Session(
                 if (lum / 1000 >= threshold) bright++
             }
             val ratio = bright.toFloat() / pixels.size
-            ratio <= maxRatio
+            if (target == null) ratio <= maxRatio else kotlin.math.abs(ratio - target) <= tolerance
         } catch (t: Throwable) {
             Log.w(TAG, "颜色判据失败，按未命中处理：${t.message}")
             false
@@ -152,7 +165,7 @@ class Session(
      * 在一帧既有的观察结果里定位。移植自 `Match.resolve()`：
      * 多候选取最靠上、再靠左的那个（文字排版的自上而下顺序）。
      */
-    fun findIn(blocks: List<OcrClient.Block>, match: Match): Pair<Int, Int>? {
+    fun findIn(blocks: List<OcrClient.Block>, match: Match, forTap: Boolean = false): Pair<Int, Int>? {
         return when (match.by) {
             "coords" -> match.x to match.y
             "key" -> keymap[match.key]
@@ -162,7 +175,8 @@ class Session(
                 // 颜色判据：裁 region 统计亮像素占比，占比够小就算命中。
                 // 命中时返回区域中心（供点击用），不命中返回 null。
                 val region = match.region ?: return null
-                val hit = brightRatioHit(lastFrame, region, match.brightness, match.brightRatioMax)
+                val hit = brightRatioHit(lastFrame, region, match.brightness, match.brightRatioMax,
+                    match.brightRatio, match.ratioTolerance)
                 if (hit) region.centerX to region.centerY else null
             }
             "ocr" -> {
@@ -178,7 +192,8 @@ class Session(
                     val haystack = normalize(block.text)
                     if (match.contains) haystack.contains(wanted) else haystack == wanted
                 }.minWithOrNull(compareBy({ it.top }, { it.left }))
-                    ?.let { it.centerX to it.centerY }
+                    ?.let { if (forTap) landing(Rect(it.left,it.top,it.right,it.bottom), match.region)
+                            else it.centerX to it.centerY }
             }
             else -> null
         }
@@ -186,6 +201,10 @@ class Session(
 
     /** 只查询不求证：画面里有没有这个东西。 */
     fun has(match: Match): Boolean = find(match) != null
+
+    fun requireObservable(match: Match) {
+        if (match.by == "ocr") check(ocrEnabled) { "配置了文字确认条件，当前 OCR 未启用" }
+    }
 
     /**
      * 执行一条弹窗规则的动作。
@@ -216,24 +235,39 @@ class Session(
 
     // --- 动作 -------------------------------------------------------------
 
-    fun tap(point: Pair<Int, Int>) {
+    fun tap(point: Pair<Int, Int>): Boolean {
         ensureRunning()
-        channel.tap(point.first, point.second)
+        return channel.tap(point.first, point.second).also { if (it) lastContact = point }
     }
 
-    fun longPress(point: Pair<Int, Int>, durationMs: Int = 800) {
+    fun longPress(point: Pair<Int, Int>, durationMs: Int = 800): Boolean {
         ensureRunning()
-        channel.longPress(point.first, point.second, durationMs)
+        return channel.longPress(point.first, point.second, durationMs)
     }
 
-    fun swipe(from: Pair<Int, Int>, to: Pair<Int, Int>, durationMs: Int) {
+    fun swipe(from: Pair<Int, Int>, to: Pair<Int, Int>, durationMs: Int): Boolean {
         ensureRunning()
-        channel.swipe(from.first, from.second, to.first, to.second, durationMs)
+        return channel.swipe(from.first, from.second, to.first, to.second, durationMs)
     }
 
-    fun key(code: String) {
+    fun gesture(path: List<Pair<Pair<Int,Int>,Int>>) {
         ensureRunning()
-        channel.key(code)
+        var point = path.first().first
+        channel.motion("DOWN",point)
+        try {
+            waitMs(path.first().second.toLong())
+            for ((next, hold) in path.drop(1)) {
+                ensureRunning()
+                point = next
+                channel.motion("MOVE",point)
+                waitMs(hold.toLong())
+            }
+        } finally { channel.motion("UP",point) }
+    }
+
+    fun key(code: String): Boolean {
+        ensureRunning()
+        return channel.key(code)
     }
 
     /**
@@ -276,8 +310,7 @@ class Session(
             return false
         }
         ensureRunning()
-        channel.keyCode(code)
-        return true
+        return channel.keyCode(code)
     }
 
     /** 表里的值 → 键码。支持单字符和少数命名键。 */
@@ -293,8 +326,7 @@ class Session(
             else -> singleCharKeyCode(lower)
         } ?: return false
         ensureRunning()
-        channel.keyCode(code)
-        return true
+        return channel.keyCode(code)
     }
 
     /** `a`~`z` → 29~54，`0`~`9` → 7~16；其它返回 null。 */
@@ -321,6 +353,24 @@ class Session(
     fun screencap(): ByteArray {
         ensureRunning()
         return channel.screencap()
+    }
+
+    fun observationFrame(): ByteArray {
+        val png = screencap()
+        if (!interaction.naturalClick && !interaction.confirmScreen) return png
+        val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size, options)
+        if (options.outWidth == width && options.outHeight == height) return png
+        val raw = requireNotNull(android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size))
+        try {
+            val scaled = android.graphics.Bitmap.createScaledBitmap(raw, width, height, true)
+            try {
+                return java.io.ByteArrayOutputStream().use {
+                    check(scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    it.toByteArray()
+                }
+            } finally { if (scaled !== raw) scaled.recycle() }
+        } finally { raw.recycle() }
     }
 
     /** 等画面稳定：连续两帧大小接近（不跑 OCR）。 */

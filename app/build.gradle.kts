@@ -11,8 +11,8 @@ android {
         applicationId = "com.vmharvest.agent"
         minSdk = 30          // takeScreenshot 需要 API 30+
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 13
+        versionName = "0.5.8"
 
         // uinput 注入通道要进原生层：Java 发不了 ioctl，
         // 而 /dev/uinput 的权限位里没有 app 的 gid。

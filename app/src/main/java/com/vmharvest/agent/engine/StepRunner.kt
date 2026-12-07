@@ -4,6 +4,8 @@ import android.util.Log
 import com.vmharvest.agent.OcrClient
 import java.io.File
 import java.util.concurrent.CancellationException
+import kotlin.math.roundToInt
+import kotlin.math.sign
 
 /**
  * 步骤执行器。移植自 `vmharvest/vmharvest/runner.py::run_steps` + `_run_step`。
@@ -26,6 +28,11 @@ class StepRunner(
     private val relaunch: (() -> Unit)? = null,
     private val onShot: (String, String, String) -> Unit = { _, _, _ -> },
     private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
+    private val reportStage: ((String) -> Boolean)? = null,
+    private val checkpointRoot: File = File(outputDir, ".progress"),
+    private val flowLoader: ((String) -> List<Step>)? = null,
+    private val flowStack: List<String> = emptyList(),
+    private val collectionVariables: MutableMap<String,String> = mutableMapOf(),
 ) {
 
     companion object {
@@ -58,8 +65,8 @@ class StepRunner(
 
     private fun recordShot(name: String, file: File, step: Step) {
         shots[name] = file
-        shotCategories[name] = step.category
-        onShot(name, step.category, step.originBlock + " " + step.name)
+        shotCategories[name] = step.imageGroup.ifBlank { step.category }
+        onShot(name, step.category, listOf(step.imageGroup, step.originBlock, step.name).joinToString(" "))
     }
 
     /** 最近几帧的画面指纹，判定 frozen 用。 */
@@ -67,6 +74,21 @@ class StepRunner(
 
     /** 分支名 → 上次判断命中与否（跳转时据此选 then_to / else_to）。 */
     private val branchHit = mutableMapOf<String, Boolean>()
+    private var pageTarget = ""
+    private var targets = emptyMap<String, Int>()
+    private val collection by lazy {
+        CollectionOps(session, outputDir, checkpointRoot, decisions, ::recordShot, collectionVariables) { key, dir ->
+            require(key !in flowStack && flowStack.size < 8) { "子流程循环或嵌套过深 $key" }
+            val steps = requireNotNull(flowLoader) { "缺少子流程库" }(key)
+            require(steps.isNotEmpty()) { "子流程没有可执行的积木 $key" }
+            val runner = StepRunner(session, dir, log, decisions=decisions, reportStage=reportStage,
+                checkpointRoot=checkpointRoot,flowLoader=flowLoader,flowStack=flowStack+key,
+                collectionVariables=collectionVariables)
+            val failure = runner.run(steps).firstOrNull { !it.ok && !it.skipped }
+            require(failure == null) { "子流程 $key / " + failure?.reason }
+            runner.shots.mapValues { (name,file) -> file to runner.shotCategories[name].orEmpty() }
+        }
+    }
 
     /**
      * 跑一串步骤。
@@ -78,6 +100,7 @@ class StepRunner(
     fun run(steps: List<Step>): List<Outcome> {
         val outcomes = mutableListOf<Outcome>()
         val indexOf = buildJumpIndex(steps)
+        targets = indexOf
         val jumpUsed = mutableMapOf<Pair<String, String>, Int>()
         var i = 0
         while (i < steps.size) {
@@ -99,7 +122,7 @@ class StepRunner(
                 break
             }
             // 分支跳转：命中看 then_to，未命中看 else_to，都没有才退回 jump_to
-            val target = resolveJump(step, indexOf, jumpUsed)
+            val target = if (outcome.skipped) null else resolveJump(step, indexOf, jumpUsed)
             i = target ?: (i + 1)
         }
         return outcomes
@@ -143,6 +166,10 @@ class StepRunner(
         indexOf: Map<String, Int>,
         jumpUsed: MutableMap<Pair<String, String>, Int>,
     ): Int? {
+        if (step.action == "identify_page") {
+            if (pageTarget.isEmpty()) return null
+            return indexOf[pageTarget]
+        }
         if (step.action != "branch") return null
         val hit = branchHit[step.name] ?: false
         var target = if (hit) step.thenTo else step.elseTo
@@ -244,16 +271,43 @@ class StepRunner(
         if (blocks.isEmpty()) "size:${png.size}"
         else blocks.map { "${it.text}@${it.left / 40},${it.top / 40}" }.sorted().joinToString("|")
 
-    private fun runOne(step: Step): Outcome {
+    private fun runOne(original: Step): Outcome {
         session.ensureRunning()
+        val step = if (session.interaction.confirmScreen && original.expect == null && original.unless != null &&
+            (original.action == "key" || original.action == "tap" && original.match?.by == "press"))
+            original.copy(expect = original.unless) else original
         return try {
             // 1) when 条件：不满足就跳过
+            if (session.interaction.confirmScreen && step.expect != null &&
+                step.action in setOf("key", "tap", "long_press")) session.requireObservable(step.expect)
+            if (step.unless != null || step.whenMatch != null) session.observe()
+            if (step.unless != null && session.has(step.unless)) {
+                return Outcome(step.name, true, skipped = true, reason = "unless_matched")
+            }
             if (step.whenMatch != null && !session.has(step.whenMatch)) {
                 log("跳过 ${step.name}：当前画面没有 ${step.whenMatch.label()}")
                 return Outcome(step.name, true, skipped = true, reason = "when_unmet")
             }
 
+            if (step.action in CollectionOps.actions) {
+                pageTarget = collection.run(step).orEmpty()
+                require(pageTarget.isEmpty() || targets.containsKey(pageTarget)) { "页面出口未找到：$pageTarget" }
+                return Outcome(step.name, true)
+            }
             when (step.action) {
+                "report_stage" -> {
+                    require(step.stageRoute in setOf("auto", "mobile")) {
+                        "上报通道不匹配（流程 ${step.stageRoute}，当前 mobile）"
+                    }
+                    require(step.stage.matches(Regex("[a-z][a-z0-9_]{0,31}"))) { "阶段名无效：${step.stage}" }
+                    if (reportStage?.invoke(step.stage) == true) {
+                        log("已上报阶段 ${step.stage}（手机心跳）")
+                        Outcome(step.name, true)
+                    } else {
+                        log("手机心跳未确认阶段 ${step.stage}")
+                        Outcome(step.name, true, skipped = true, reason = "stage_unconfirmed")
+                    }
+                }
                 "wait" -> {
                     session.waitMs((step.seconds * 1000).toLong())
                     Outcome(step.name, true)
@@ -274,8 +328,11 @@ class StepRunner(
                     Outcome(step.name, true)
                 }
                 "key" -> {
-                    session.key(step.key.ifBlank { "back" })
+                    val sent = session.key(step.key.ifBlank { "back" })
+                    if (!sent && session.interaction.confirmScreen) return Outcome(step.name, false, reason = "按键未被接收")
                     session.waitMs(ms(step.afterWait))
+                    if (session.interaction.confirmScreen && step.expect != null && !confirmTarget(step, step.expect))
+                        return Outcome(step.name, false, reason = "按键后未确认预期画面")
                     Outcome(step.name, true)
                 }
                 "swipe" -> {
@@ -338,12 +395,13 @@ class StepRunner(
 
         val point = locate(step) ?: return missing(step)
         log((if (longPress) "长按" else "点击") + " (${point.first},${point.second})")
-        if (longPress) session.longPress(point) else session.tap(point)
+        val sent = if (longPress) session.longPress(point) else session.tap(point)
+        if (!sent && session.interaction.confirmScreen) return Outcome(step.name, false, reason = "点击未被接收")
         session.waitMs(ms(step.afterWait))
 
         // 3) expect 验证
         val expect = step.expect
-        if (expect != null && !hasFresh(expect)) {
+        if (expect != null && !checkExpected(step, expect)) {
             return Outcome(step.name, false, reason = "操作后未出现预期画面：${expect.label()}")
         }
         return Outcome(step.name, true)
@@ -351,10 +409,16 @@ class StepRunner(
 
     /** 真实按键（press）。失败时退回 keymap 同名坐标，和桌面版一致。 */
     private fun press(step: Step, match: Match): Outcome {
-        val pressed = runCatching { session.pressKey(match.key) }.getOrDefault(false)
+        val pressed = try {
+            session.pressKey(match.key)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            false
+        }
         if (pressed) {
             session.waitMs(ms(step.afterWait))
-            if (step.expect != null && !hasFresh(step.expect)) {
+            if (step.expect != null && !checkExpected(step, step.expect)) {
                 return Outcome(step.name, false, reason = "按键后未出现预期画面：${step.expect.label()}")
             }
             return Outcome(step.name, true)
@@ -367,9 +431,10 @@ class StepRunner(
                     + "请在脚本 keymap 段补一个同名坐标。"),
             )
         log("按键 ${match.key} 不可用，改用坐标 (${fallback.first},${fallback.second})")
-        session.tap(fallback)
+        if (!session.tap(fallback) && session.interaction.confirmScreen)
+            return Outcome(step.name, false, reason = "备用坐标点击未被接收")
         session.waitMs(ms(step.afterWait))
-        if (step.expect != null && !hasFresh(step.expect)) {
+        if (step.expect != null && !checkExpected(step, step.expect)) {
             return Outcome(step.name, false, reason = "点击后未出现预期画面：${step.expect.label()}")
         }
         return Outcome(step.name, true)
@@ -399,38 +464,82 @@ class StepRunner(
 
         val from = step.fromPoint
         val to = step.toPoint
-        var previous = ""
-        var identical = 0
+        val seen = mutableListOf<IntArray>()
+        val adaptive = session.interaction.adaptiveScroll
+        val width = if (adaptive) session.width else 0
+        val height = if (adaptive) session.height else 0
+        var settled: ByteArray? = null
+        var previousSample: IntArray? = null
+        var fullTravel = 0.0
+        var lastDistance = 1.0
+        var repeats = 0
         val saved = mutableListOf<String>()
-
         for (index in 1..step.scrollMax) {
             if (session.stopped()) return Outcome(step.name, false, reason = "cancel_requested")
-            val png = decisions.frame(session::stopped, session::screencap)
-            val name = template.replace("{n}", index.toString().padStart(2, '0'))
-            val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height, decisions)
-            recordShot(name, file, step)
-            saved += name
-            log("截图 ${index}：$name（${file.length() / 1024} KB）")
-
-            // 到底判定：用"识别到的文字 + 位置"做指纹
-            val fingerprint = contentFingerprint()
-            if (previous.isNotEmpty() && fingerprint == previous) {
-                identical++
-                if (identical >= step.scrollSame) {
-                    log("连续 $identical 次画面未变，认为已到底")
+            val png = settled ?: decisions.frame(session::stopped, session::screencap)
+            val frame = ScrollFrame(png, width, height)
+            val listing = frame.region(step.listRegion)
+            val end = frame.hasMarker(listing, step.endMarker)
+            if (end && step.firstItemRegion?.let { frame.hasMarker(frame.region(it), step.endMarker) } == true) {
+                log("首项已出现结束标记，不保存本页")
+                break
+            }
+            val signature = frame.signature(listing)
+            val itemArea = frame.region(step.itemRegion ?: step.listRegion)
+            var distance = if (adaptive && from != null && to != null)
+                frame.itemExtent(itemArea, step.continueColors, to.first-from.first, to.second-from.second) else 1.0
+            if (adaptive && distance == 0.0) {
+                log("物品检测区已空，结束采集")
+                break
+            }
+            if (adaptive && previousSample != null && from != null && to != null) {
+                val moved = ScrollFrame.travel(previousSample, signature, to.first-from.first, to.second-from.second)
+                if (moved > 0) {
+                    if (fullTravel > 0) distance = minOf(distance, moved/fullTravel)
+                    fullTravel = maxOf(fullTravel, moved/lastDistance)
+                }
+            }
+            if (seen.any { ScrollFrame.same(it, signature) }) {
+                repeats++
+                if (repeats + 1 >= step.scrollSame) {
+                    log("列表画面重复，停止滚动")
                     break
                 }
             } else {
-                identical = 0
+                repeats = 0
+                val name = template.replace("{n}", (saved.size + 1).toString().padStart(2, '0'))
+                val file = saveShot(outputDir, name, png, step.shotRegions, session.width, session.height, decisions)
+                recordShot(name, file, step)
+                saved += name
+                seen += signature
+                log("截图 ${saved.size}：$name")
             }
-            previous = fingerprint
-
+            if (end || !adaptive && !frame.hasItems(itemArea, step.continueColors)) {
+                log("达到滚动停止条件")
+                break
+            }
             if (index < step.scrollMax && from != null && to != null) {
-                session.swipe(from, to, step.durationMs)
+                if (session.stopped()) return Outcome(step.name, false, reason = "cancel_requested")
+                val dx = to.first - from.first
+                val dy = to.second - from.second
+                var delta = (dx*distance).roundToInt() to (dy*distance).roundToInt()
+                if (delta == (0 to 0)) delta = dx.sign to dy.sign
+                val sent = session.swipe(from, (from.first+delta.first) to (from.second+delta.second), step.durationMs)
+                previousSample = signature
+                lastDistance = distance
+                if (adaptive && !sent) return Outcome(step.name, false, reason = "滚动未被接收")
                 session.waitMs(ms(step.afterWait))
+                if (adaptive) {
+                    settled = session.interaction.settle(step.timeout, session::waitMs) {
+                        val data = decisions.frame(session::stopped, session::screencap)
+                        val next = ScrollFrame(data, width, height)
+                        val sample = next.signature(next.region(step.listRegion))
+                        Triple(data, sample, !ScrollFrame.same(signature, sample))
+                    }.first
+                }
             }
         }
-        if (saved.isEmpty()) return Outcome(step.name, false, reason = "no_screenshots")
+        if (saved.isEmpty()) return Outcome(step.name, true, skipped = true, reason = "end_marker")
         return Outcome(step.name, true, shot = File(outputDir, saved.first()), category = step.category)
     }
 
@@ -491,8 +600,20 @@ class StepRunner(
      */
     private fun branch(step: Step): Outcome {
         val match = step.match ?: return Outcome(step.name, false, reason = "branch 需要 match")
+        if (session.interaction.confirmScreen && step.confirmAttempts > 0) {
+            session.requireObservable(match)
+            val action = step.elseSteps.first()
+            repeat(step.confirmAttempts) {
+                if (hasFresh(match)) return Outcome(step.name, true)
+                val result = runOne(action)
+                if (!result.ok || result.skipped) return result
+                if (confirmTarget(action, match)) return Outcome(step.name, true)
+            }
+            return Outcome(step.name, false, reason = "达到尝试上限，仍未确认目标")
+        }
         // 分支只想知道「有没有」，不关弹窗、不重试——那些是 locate() 的副作用
-        val hit = runCatching { session.has(match) }.getOrElse { e ->
+        val hit = runCatching { hasFresh(match) }.getOrElse { e ->
+            if (e is CancellationException) throw e
             log("分支 ${step.name}：判断时出错（按未命中处理）${e.javaClass.simpleName}: ${e.message}")
             false
         }
@@ -551,11 +672,15 @@ class StepRunner(
      */
     private fun locate(step: Step): Pair<Int, Int>? {
         val match = step.match ?: return null
+        val tapAction = step.action in setOf("tap", "long_press", "input_by_ocr")
+        val offset = step.offset ?: (0 to 0)
+        fun finalPoint(point: Pair<Int, Int>): Pair<Int, Int> =
+            if (tapAction) (point.first + offset.first) to (point.second + offset.second) else point
         // 最快路径：坐标与映射表不需要看屏幕
         if (match.by == "coords" || match.by == "key") {
             val point = session.find(match)
             if (point == null) log("${match.label()} 不在映射表里")
-            return point
+            return point?.let(::finalPoint)
         }
         if (match.by == "press") return null     // 由调用方按"按键"处理
 
@@ -566,8 +691,11 @@ class StepRunner(
             if (session.stopped()) return null
             attempts++
             val blocks = session.observe()
-            val point = session.findIn(blocks, match)
-            if (point != null) return point
+            val forTap = tapAction && offset == (0 to 0)
+            val point = session.findIn(blocks, match, forTap)
+                ?: step.fallbackText.takeIf { it.isNotEmpty() && match.by == "ocr" }
+                    ?.let { session.findIn(blocks, match.copy(text = it), forTap) }
+            if (point != null) return finalPoint(point)
             if (dismissed < MAX_DISMISS) {
                 val closed = dismissCover(blocks)
                 if (closed != null) {
@@ -610,7 +738,7 @@ class StepRunner(
         while (attempts < limit && System.currentTimeMillis() < deadline) {
             attempts++
             val boxes = try {
-                vision.detect(session.screencap())
+                vision.detect(session.observationFrame())
             } catch (error: Exception) {
                 lastError = "${error.javaClass.simpleName}: ${error.message}"
                 log("  视觉检测失败（第 $attempts 次）：$lastError")
@@ -643,7 +771,7 @@ class StepRunner(
                     log("${step.name}：弹窗关不掉，跳过点击")
                     return Outcome(step.name, false, reason = "covered_by_popup")
                 }
-                session.tap(best.centerX to best.centerY)
+                session.tap(session.landing(Rect(best.left,best.top,best.right,best.bottom), step.detectRegion))
                 session.waitMs(ms(step.afterWait))
             }
             return Outcome(step.name, true)
@@ -751,12 +879,20 @@ class StepRunner(
         return session.has(match)
     }
 
+    private fun checkExpected(step: Step, match: Match) =
+        if (session.interaction.confirmScreen) confirmTarget(step, match) else hasFresh(match)
+
+    private fun confirmTarget(step: Step, match: Match): Boolean {
+        return session.interaction.settle(step.timeout, session::waitMs) {
+            val found = hasFresh(match)
+            val frame = ScrollFrame(requireNotNull(session.lastFrame))
+            Triple(Unit, frame.signature(frame.region(match.region)), found)
+        }.second
+    }
+
     /** 画面指纹：文字 + 大致位置。比字节数可靠，比逐像素比较稳。 */
     private fun frameFingerprint(blocks: List<OcrClient.Block>): String =
         blocks.map { "${it.text}@${it.left / 40},${it.top / 40}" }.sorted().joinToString("|")
-
-    private fun contentFingerprint(): String =
-        frameFingerprint(runCatching { session.observe() }.getOrDefault(emptyList()))
 
     /**
      * 屏幕左下角找返回按钮：这一小块区域**没有**可读文字时，

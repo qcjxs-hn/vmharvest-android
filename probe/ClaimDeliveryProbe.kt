@@ -39,6 +39,12 @@ fun main(args: Array<String>) {
         File(root, "fixture.png").copyTo(File(capture.photos, name))
         capture.record(name, if (mode == "published") "" else category)
     }
+    if (mode == "fields" || mode == "retry") {
+        val source = File(capture.photos, "screen-1.png")
+        val rule = org.json.JSONObject().put("fieldKey", "level").put("fieldName", "等级").put("source", source.name)
+        capture.recordField(rule, "0", source)
+        if (mode == "fields") capture.recordField(rule.put("fieldKey", "score").put("fieldName", "评分"), null, source)
+    }
     if (mode == "interrupted") {
         // The process can die after publishing the PNG but before writing shots.json.
         File(root, "fixture.png").copyTo(File(capture.photos, "01_role_info_02.png"))

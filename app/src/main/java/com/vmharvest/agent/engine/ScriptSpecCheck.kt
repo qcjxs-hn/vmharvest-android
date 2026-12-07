@@ -28,6 +28,8 @@ object ScriptSpecCheck {
         checkCancellableWaits()
         // req-app-parity.md 的新语义
         checkOverridesApplied()
+        checkStageRoutes()
+        checkParameterizedFragment()
         checkOverridesRejectedUnknownKey()
         checkOverridesIsolatedPerFlowItem()
         checkDisabledDisablesPrevious()
@@ -40,6 +42,7 @@ object ScriptSpecCheck {
         // studio input.android.mode 契约
         checkAndroidInputModeRead()
         checkDesktopOnlyFallsBackToAuto()
+        checkCollectionBlocks()
 
         println("通过 $passed 项，失败 ${failures.size} 项")
         failures.forEach { println("  ✗ $it") }
@@ -54,6 +57,45 @@ object ScriptSpecCheck {
         } else {
             failures.add(if (detail.isBlank()) name else "$name — $detail")
         }
+    }
+
+    private fun checkStageRoutes() {
+        val flow = buildFlow(
+            blocks = """ "progress": {"steps":[
+                {"action":"report_stage","stage":"logging_in"},
+                {"action":"report_stage","stage":"success"}]},
+                "cond":{"steps":[{"action":"branch","match":{"by":"ocr","text":"ok"},
+                "then":[{"action":"report_stage","stage":"success"}]}]} """,
+            flowBlocks = """["progress",{"block":"progress","overrides":{
+                "stage_route":"pc","steps":{"2":{"stage_route":"mobile","stage":"login_ready"}}}},"cond"]""",
+        )
+        val steps = Script.parse(flow).stepsOf("full")
+        expect("旧积木自动选择任务通道", steps[0].stageRoute == "auto")
+        expect("流程项通道只覆盖第一个阶段", steps[2].stageRoute == "pc")
+        expect("第二步覆盖手机阶段", steps[3].stageRoute == "mobile" && steps[3].stage == "login_ready")
+        expect("Studio 内联条件中的上报阶段", steps.last().reportsStage())
+    }
+
+    private fun checkParameterizedFragment() {
+        val script = Script.parse("""{"game":{"key":"sample"},"blocks":{
+            "press":{"steps":[{"action":"tap","match":{"by":"press","key":"a"}}]},
+            "choose":{"steps":[{"action":"tap","match":{"by":"ocr","text":"First"}}]},
+            "shot":{"steps":[{"action":"shot","file":"item.png","match":{"by":"ocr","text":"Ready"}}]}
+        },"fragments":{"test":[{"block":"press","unless":{"by":"ocr","text":"Ready"},"attempts":3,
+            "overrides":{"key":"b"}},{"block":"choose","fallback_text":"Second"},
+            {"block":"shot","image_group":"Items"}]},"flows":{"full":{"blocks":["@test"]}}}""")
+        val (menu, choose, shot) = script.stepsOf("full")
+        var rest = listOf(menu)
+        var presses = 0
+        while (rest.isNotEmpty()) {
+            val branch = rest.single()
+            expect("目标已出现时不再按键", branch.match?.text == "Ready" && branch.thenSteps.isEmpty())
+            expect("每轮使用流程指定的按键", branch.elseSteps.first().match?.key == "b")
+            presses++
+            rest = branch.elseSteps.drop(1)
+        }
+        expect("按键重试次数", presses == 3)
+        expect("备用文字和分类按片段参数传递", choose.fallbackText == "Second" && shot.imageGroup == "Items")
     }
 
     private fun checkShotRegions() {
@@ -265,6 +307,19 @@ object ScriptSpecCheck {
     // --- req-app-parity.md -------------------------------------------------
 
     /** §3：流程项 overrides 必须真的生效。 */
+    private fun checkCollectionBlocks() {
+        for (action in CollectionOps.actions) {
+            val source = buildFlow(
+                blocks = """ "sample":{"steps":[{"name":"采集","action":"$action","options":{"value":"default","kept":42}}]} """,
+                flowBlocks = """[{"block":"sample","overrides":{"options":{"value":"first"}}},"sample"]""",
+            )
+            val steps = Script.parse(source).stepsOf("full").filter { it.action == action }
+            expect("跨游戏积木 $action 的默认参数和调用参数隔离",
+                steps.size == 2 && steps[0].options?.optString("value") == "first" &&
+                steps[1].options?.optString("value") == "default" && steps[0].options?.optInt("kept") == 42)
+        }
+    }
+
     private fun checkOverridesApplied() {
         val flow = buildFlow(
             blocks = """
@@ -406,6 +461,44 @@ object ScriptSpecCheck {
         expect("input.android.mode=shell 生效", shell.inputMode == InputMode.SHELL, "实际 ${shell.inputMode}")
         val uinput = Script.parse(flowWithInput("""{"android":{"mode":"uinput"}}"""))
         expect("只有 android 段时 uinput 生效", uinput.inputMode == InputMode.UINPUT, "实际 ${uinput.inputMode}")
+        expect("旧流程默认关闭节奏", uinput.paceLevel == 0)
+        expect("旧流程默认关闭独立操作开关", uinput.interaction == Interaction())
+        val behavior = Script.parse(flowWithInput("""{"adaptive_scroll":true,"sample_ms":75,"stable_frames":3}""")).interaction
+        expect("独立开关和观察参数", behavior == Interaction(adaptiveScroll=true,sampleMs=75,stableFrames=3))
+        expect("开关严格读取", runCatching { Script.parse(flowWithInput("""{"confirm_screen":"false"}""")) }.isFailure)
+        val guarded = Script.parse(buildFlow(
+            """"toggle":{"steps":[{"name":"一次按键","action":"key","key":"enter","timeout":2}]}""",
+            """[{"block":"toggle","attempts":4,"unless":{"by":"ocr","text":"ready","region":[1,2,60,40]}}]"""
+        )).stepsOf("full").single()
+        expect("操作次数及确认区域来自流程项", guarded.confirmAttempts == 4 && guarded.match?.region == Rect(1,2,60,40))
+        val states = listOf(false, true, false, true, true, true).iterator()
+        var reads = 0
+        val (result, found) = behavior.settle(2.0, {}) {
+            val hit = states.next()
+            Triple(++reads, intArrayOf(if (hit) 0xffffff else 0), hit)
+        }
+        expect("目标短暂闪现时持续观察", found && result == 6)
+        val listA = IntArray(96*64) { (it * 123457) and 0xffffff }
+        val listB = IntArray(listA.size) { listA[(it + 8*96) % listA.size] }
+        expect("按列表实际位移估算行程", ScrollFrame.travel(listA,listB,0,-100) == 8.0/64)
+        val paced = Script.parse(flowWithInput("""{"pace_level":10,"android":{"mode":"shell"}}"""))
+        expect("节奏和输入通道独立", paced.paceLevel == 10 && paced.inputMode == InputMode.SHELL)
+        expect("拒绝无效节奏", runCatching { Script.parse(flowWithInput("""{"pace_level":21}""")) }.isFailure)
+        var time = 0L
+        var stopping = false
+        val pacer = InputPacer(paced.paceLevel, { stopping }, { time }, { time += it })
+        pacer.beforeInput()
+        expect("首次输入立即执行", time == 0L)
+        time += 500
+        pacer.beforeInput()
+        expect("仅补剩余间隔", time in 1000L..1100L)
+        time += 2000
+        val afterRecognition = time
+        pacer.beforeInput()
+        expect("已有等待计入间隔", time == afterRecognition)
+        stopping = true
+        expect("停止任务可中断节奏", runCatching { pacer.beforeInput() }.exceptionOrNull()
+                is java.util.concurrent.CancellationException)
     }
 
     /**

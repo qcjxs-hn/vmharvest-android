@@ -55,7 +55,7 @@ def verify(dispatcher, tmp, java, only_game=None):
              (9004, "empty", "role_info", "failed", 0), (9004, "upload", "role_info", "done", 2),
              (9004, "retry", "role_info", "done", 1), (9004, "published", "inventory", "done", 4),
              (9004, "commit", "role_info", "done", 1), (9001, "success", "role_info", "failed", 1),
-             (9005, "success", "bag", "failed", 1)]
+             (9005, "success", "bag", "failed", 1), (9004, "fields", "role_info", "failed", 1)]
     config_path = tmp / "mobile.json"
     config_path.write_text(json.dumps({
         "data_dir": "mobile-data", "encryption_key": Fernet.generate_key().decode(),
@@ -145,6 +145,11 @@ def verify(dispatcher, tmp, java, only_game=None):
                 assert worker.returncode == 0, result
             receipt = json.loads(result.splitlines()[-1])
             assert (receipt["status"], len(receipt["images"])) == (expected, image_count), receipt
+            if mode in {"fields", "retry"}:
+                assert receipt["properties"] == [{"fieldKey": "level", "fieldName": "等级", "fieldValue": "0"}], receipt
+            if mode == "fields":
+                assert [entry["path"] for entry in receipt["diagnostics"]] == ["task_failure.png"], receipt
+                assert all("task_failure" not in row["path"] for row in receipt["images"])
             if mode == "retry":
                 assert receipt["cleanup_status"] == "pending" and not receipt["credentials_cleared"]
             if mode == "published":

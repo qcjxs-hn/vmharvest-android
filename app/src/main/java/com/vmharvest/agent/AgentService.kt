@@ -311,13 +311,18 @@ class AgentService : Service() {
         check(delivery.photos.isDirectory || delivery.photos.mkdirs()) { "无法创建任务图片目录" }
         val cancel = ClaimCancellation(claim.taskId, claim.cancelRequested)
         val active = java.util.concurrent.atomic.AtomicBoolean(true)
-        val stage = java.util.concurrent.atomic.AtomicReference("capturing")
+        var stage = "launching"
+        val heartbeatLock = Any()
         emit("本单采集引擎 ${decisions.version}")
-        fun heartbeat() {
+        fun heartbeat(nextStage: String? = null): Boolean = synchronized(heartbeatLock) {
+            if (!active.get()) return@synchronized false
+            if (nextStage != null) stage = nextStage
             try {
-                cancel.observe(client.heartbeat(stage = stage.get(), ready = false, taskId = claim.taskId))
+                cancel.observe(client.heartbeat(stage = stage, ready = false, taskId = claim.taskId))
+                true
             } catch (e: Exception) {
                 emit("任务心跳暂时失败：${e.javaClass.simpleName}")
+                false
             }
         }
         val watcher = Thread {
@@ -338,15 +343,14 @@ class AgentService : Service() {
                     stopping -> "failed" to "service_stopped"
                     !delivery.started.createNewFile() -> "failed" to "capture_interrupted"
                     else -> try {
-                        val result = captureClaim(claim, delivery) { stopping || cancel.cancelled }
+                        val result = captureClaim(claim, delivery, ::heartbeat) { stopping || cancel.cancelled }
                         result.status to result.reason
                     } catch (e: Exception) {
                         emit("任务中断：${e.javaClass.simpleName} ${e.message.orEmpty().take(160)}")
                         "failed" to "capture_exception:${e.javaClass.simpleName}"
                     }
                 }
-                stage.set("processing")
-                heartbeat()
+                heartbeat("processing")
                 val reason = when {
                     cancel.cancelled -> "cancel_requested"
                     stopping -> "service_stopped"
@@ -354,7 +358,7 @@ class AgentService : Service() {
                 }
                 delivery.prepare(outcome.first, reason, ::emit)
             }
-            stage.set("uploading")
+            synchronized(heartbeatLock) { stage = "uploading" }
             val receipt = delivery.deliver(client, ClaimFinalizer(noBackupFilesDir, client), ::emit)
             val count = receipt.optJSONArray("images")?.length() ?: 0
             emit("任务 ${claim.taskId} 服务端已确认 ${receipt.optString("status")}，交付 $count 张图")
@@ -367,6 +371,7 @@ class AgentService : Service() {
     private fun captureClaim(
         claim: DispatcherClient.Claim,
         delivery: ClaimDelivery,
+        reportStage: (String) -> Boolean,
         cancelled: () -> Boolean,
     ): CaptureEngine.Result {
         // 1) 选脚本：任务指定 > 界面选择 > 默认
@@ -397,24 +402,34 @@ class AgentService : Service() {
             val vision = if (visionSettings.enabled) {
                 VisionClient(visionSettings) { emit("  $it") }
             } else null
+            val recognizer = OcrEngine.resolve(this, loaded.json, appConfig)
+            val fields = ResultOcr(loaded.json.optJSONArray("result_ocr"), recognizer)
             CaptureEngine(
                 decisions = delivery.decisions,
                 script = script,
                 channel = channel,
                 root = rootShell,
-                ocr = OcrEngine.resolve(this, loaded.json, appConfig),
+                ocr = recognizer,
                 outputDir = delivery.photos,
                 log = { emit("  $it") },
                 shouldStop = cancelled,
+                reportStage = reportStage,
                 businessMenu = { hints ->
                     BusinessMenu.execute(this, rootShell, script.game.packageName, hints, claim.config, claim.captureOptions, cancelled)
                 },
                 onShot = { name, category, step ->
                     delivery.record(name, category, step)
+                    fields.onImage(name, delivery)
                     if (review != null && delivery.isSelectedImage(name)) review.offer(File(delivery.photos, name))
                 },
                 vision = vision,
-            ).run(selection.name)
+            ).run(selection.name).also { result ->
+                if (result.status != "success" && !cancelled() && script.game.packageName.isNotBlank() &&
+                    rootShell.foregroundPackage() == script.game.packageName) {
+                    runCatching { delivery.rememberFailure { rootShell.screenshot() } }
+                        .onFailure { emit("无法取得失败现场：${it.javaClass.simpleName}") }
+                }
+            }
         }
         } finally {
             runCatching { channel.close() }

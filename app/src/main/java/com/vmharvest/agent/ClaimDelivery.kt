@@ -42,6 +42,94 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
         writeAtomic(index, recorded.toString())
     }
 
+    private val fieldFile = File(dir, "result-ocr.json")
+    private val fields = if (fieldFile.isFile) JSONObject(fieldFile.readText()) else JSONObject()
+
+    fun recordField(rule: JSONObject, value: String?, source: File) {
+        val key = rule.getString("fieldKey")
+        val row = JSONObject().put("fieldKey", key).put("fieldName", rule.getString("fieldName"))
+        if (value != null) row.put("fieldValue", value) else {
+            row.put("source", rule.getString("source")).put("message", "OCR 字段读取失败")
+            if (source.isFile) rememberFailure { source.readBytes() }
+        }
+        fields.put(key, row)
+        writeAtomic(fieldFile, fields.toString())
+    }
+
+    fun recordPage(rule: JSONObject, name: String, values: List<String>, failed: String?, file: File) {
+        val key = rule.getString("fieldKey")
+        val row = fields.optJSONObject(key)?.takeIf { it.has("pages") }
+            ?: JSONObject().put("fieldKey", key).put("fieldName", rule.getString("fieldName"))
+                .put("aggregate", rule.optJSONObject("items")?.optString("aggregate", "list") ?: "list")
+                .put("pages", JSONObject())
+        val page = JSONObject().put("values", JSONArray(values))
+        if (failed != null) {
+            page.put("message", failed)
+            if (file.isFile) rememberFailure { file.readBytes() }
+        }
+        row.getJSONObject("pages").put(name, page)
+        fields.put(key, row)
+        writeAtomic(fieldFile, fields.toString())
+    }
+
+    private fun collectField(row: JSONObject, properties: JSONArray, errors: JSONArray) {
+        val pages = row.optJSONObject("pages")
+        if (pages == null) {
+            if (row.has("fieldValue")) properties.put(row) else errors.put(row)
+            return
+        }
+        val key = row.getString("fieldKey")
+        val mode = row.getString("aggregate")
+        val values = mutableListOf<String>()
+        val digits = Regex("[0-9]+")
+        val names = pages.keys().asSequence().sortedWith(compareBy<String>(
+            { name -> digits.replace(name) { it.value.trimStart('0').padStart(255, '0') } }, { it }))
+        var readable = false
+        for (name in names) {
+            val page = pages.getJSONObject(name)
+            val matches = page.getJSONArray("values")
+            for (i in 0 until matches.length()) values.add(matches.getString(i))
+            if (!page.has("message") || matches.length() > 0) readable = true
+            if (page.has("message")) errors.put(JSONObject().put("fieldKey", key).put("source", name)
+                .put("message", page.getString("message")))
+        }
+        val value = when (mode) {
+            "count" -> if (readable) values.size.toString() else ""
+            "unique" -> values.distinct().joinToString("\n")
+            else -> values.joinToString("\n")
+        }
+        if (value.isNotEmpty()) properties.put(JSONObject().put("fieldKey", key)
+            .put("fieldName", row.getString("fieldName")).put("fieldValue", value))
+    }
+
+    fun rememberFailure(capture: () -> ByteArray) {
+        val target = File(photos, "task_failure.png")
+        if (target.isFile) return
+        val temp = File(dir, "failure.tmp")
+        try {
+            temp.writeBytes(capture())
+            if (completePng(temp)) java.nio.file.Files.move(temp.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun checksums(file: File): Pair<String, String> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val contentMd5 = MessageDigest.getInstance("MD5")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(16384)
+            while (true) {
+                val count = input.read(buffer)
+                if (count == -1) break
+                digest.update(buffer, 0, count)
+                contentMd5.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) } to contentMd5.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private fun categoriesIn(text: String): List<String> = known.filter {
         Regex("(?<![a-z0-9])" + Regex.escape(it) + "(?![a-z0-9])").containsMatchIn(text)
     }
@@ -149,18 +237,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
                 val file = File(photos, name)
                 val (sha, md5) = try {
                     require(file.canonicalFile.toPath().startsWith(photos.canonicalFile.toPath()) && file.isFile && file.length() > 0)
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val contentMd5 = MessageDigest.getInstance("MD5")
-                    file.inputStream().use { input ->
-                        val buffer = ByteArray(16384)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count == -1) break
-                            digest.update(buffer, 0, count)
-                            contentMd5.update(buffer, 0, count)
-                        }
-                    }
-                    digest.digest().joinToString("") { "%02x".format(it) } to contentMd5.digest().joinToString("") { "%02x".format(it) }
+                    checksums(file)
                 } catch (e: Exception) {
                     lostFiles++
                     log("已登记的图片无法读取：$name")
@@ -183,14 +260,29 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             categories.put(category, entry)
             jian4.put(JSONObject(entry.toString()).put("name", category))
         }
-        val executionComplete = captureStatus == "success" && stopReason.isEmpty()
+        val properties = JSONArray()
+        val fieldErrors = JSONArray()
+        fields.keys().forEach { key ->
+            val row = fields.getJSONObject(key)
+            collectField(row, properties, fieldErrors)
+        }
+        val scene = File(photos, "task_failure.png")
+        val hasScene = (captureStatus != "success" || stopReason.isNotEmpty() || fieldErrors.length() > 0) &&
+            scene.isFile && completePng(scene)
+        if (hasScene) {
+            val (sha, md5) = checksums(scene)
+            descriptors.put(JSONObject().put("path", scene.name).put("size", scene.length()).put("sha256", sha).put("md5", md5))
+            paths.put(scene.name, scene.name)
+        }
+        val executionComplete = captureStatus == "success" && stopReason.isEmpty() && fieldErrors.length() == 0
         val errors = missingCategories + lostFiles + if (executionComplete) 0 else 1
         val outcome = decisions.delivery(names.size, executionComplete, errors)
         val allCaptured = outcome == 2
-        val checkpoint = claim.gameId == 9004 && claim.captureOnly && allCaptured
+        val checkpoint = claim.gameId == 9004 && claim.captureOnly && allCaptured && !hasScene
         val reason = when {
             checkpoint -> ""
             stopReason.isNotBlank() -> stopReason
+            fieldErrors.length() > 0 -> "result_ocr_failed"
             lostFiles > 0 -> "image_read_failed"
             unmapped.isNotEmpty() && missingCategories > 0 -> "category_mapping_missing"
             allCaptured -> "cleanup_unverified"
@@ -206,7 +298,10 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             put("credentials_cleared", false)
             put("logout_completed", false)
             put("category_results", categories)
-            put("data", JSONObject().put("content", JSONObject().put("images", images).put("propertyValues", JSONArray())))
+            put("data", JSONObject().put("content", JSONObject().put("images", images).put("propertyValues", properties)))
+            put("properties", properties)
+            if (fieldErrors.length() > 0) put("errors", fieldErrors)
+            if (hasScene) put("diagnostics", JSONArray().put(JSONObject().put("path", scene.name)))
             put("capture_execution_status", if (allCaptured) "completed" else "aborted")
             put("capture_outcome", if (allCaptured) (if (claim.gameId == 9001) "complete" else "success") else if (outcome == 1) "partial" else "failed")
             put("capture_stop_reason", if (allCaptured) "" else reason)
@@ -224,7 +319,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             }
         }
         val payload = JSONObject().put("files", descriptors).put("result", result)
-        if (names.isNotEmpty()) payload.put("transport", "oss")
+        if (descriptors.length() > 0) payload.put("transport", "oss")
         if (checkpoint) payload.put("capture_only", true)
         writeAtomic(pending, JSONObject().put("manifest", payload).put("paths", paths).toString())
     }

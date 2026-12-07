@@ -117,11 +117,18 @@ class SendeventInputChannel(
      * 这比 shell 通道的「原地滑动」可靠——按住就是按住，
      * 不依赖系统把同起止点识别成长按。
      */
-    override fun longPress(x: Int, y: Int, durationMs: Int): Boolean {
+    override fun longPress(x: Int, y: Int, durationMs: Int): Boolean = timedTap(x, y, durationMs.coerceAtLeast(400))
+
+    override fun timedTap(x: Int, y: Int, durationMs: Int): Boolean {
         val downOk = runSequence(down(x, y))
         if (!downOk) return false
-        Thread.sleep(durationMs.coerceAtLeast(400).toLong())
-        return runSequence(up())
+        val released: Boolean
+        try {
+            Thread.sleep(durationMs.toLong())
+        } finally {
+            released = runSequence(up())
+        }
+        return released
     }
 
     /** 滑动：按下 → 若干中间点 → 抬起。 */

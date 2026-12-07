@@ -19,6 +19,12 @@ import javax.imageio.ImageIO
 
 /** The only host inputs in this test are synthetic pixels, signed test records and fake transport outcomes. */
 fun main(args: Array<String>) {
+    val arithmetic = ("""{"abi":1,"format":"vmharvest.capture-engine","functions":{"capture_retry":0,"delivery_outcome":["*",1000000,999999],"mask_radius":["//",-5,3],"upload_retry":["*",-999999,999999]},"version":"1.0.7"}""" + "\n").toByteArray()
+    val vm = CaptureProgram.parse(arithmetic, "1.0.7")
+    check(vm.evaluate("mask_radius","width" to 0,"minimum" to 0) == -2)
+    check(vm.evaluate("delivery_outcome","images" to 0,"complete" to 0,"errors" to 0) == 1000000)
+    check(vm.evaluate("upload_retry","attempt" to 0,"transient" to 0) == -1000000)
+    println("PASS Kotlin ABI floor(-5/3)=-2, multiplication saturates to +/-1000000")
     args.map(::File).filter { it.isFile }.forEach { program ->
         val actual = CaptureDecisions(CaptureProgram.parse(program.readBytes(), "1.0.1"))
         check(actual.maskRadius(720, 10) == 15 && actual.retryUpload(2, null) &&
@@ -48,7 +54,25 @@ fun main(args: Array<String>) {
             normalStore.activate(normalStore.prepare(official))
             val active = normalStore.pin(dir.resolve("formal-order")) { }
             check(active.version == version && active.maskRadius(720,10) == 15 && active.delivery(1,false,1) == 1)
-            println("PASS actual release signed by production Ed25519 key, check/download/activate/pin/evaluate $version")
+            val pixels = BufferedImage(720,32,BufferedImage.TYPE_INT_RGB)
+            for (y in 0 until 32) for (x in 82..94) pixels.setRGB(x,y,0xFFFFFF)
+            val raw = ByteArrayOutputStream().also { ImageIO.write(pixels,"PNG",it) }.toByteArray()
+            var reads = 0
+            val first = active.frame({ false }) { if (++reads == 1) throw FrameUnavailable(true,"fixture") else raw }
+            val request = DispatcherClient.Claim("signed-asset-fixture","unused",JSONObject(),
+                JSONObject().put("inventory",true),9004,captureOnly=true)
+            val journal = ClaimDelivery(dir.resolve("formal-delivery"),request,active)
+            val masks = ShotRegions(masks=listOf(Rect(40,0,180,32)))
+            val file = saveShot(journal.photos,"02_inventory.png",first,masks,720,32,active)
+            val baseline = saveShot(dir,"formal-baseline.png",first,masks,720,32,CaptureDecisions())
+            check(reads == 2 && ImageIO.read(file).getRGB(88,16) != ImageIO.read(baseline).getRGB(88,16))
+            journal.record(file.name,"inventory")
+            journal.prepare("failed","cancel_requested") { }
+            val partial = JSONObject(journal.dir.resolve("manifest.json").readText()).getJSONObject("manifest")
+            check(partial.getJSONObject("result").optString("capture_outcome") == "partial")
+            val sha = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+            check(partial.getJSONArray("files").getJSONObject(0).optString("sha256") == sha)
+            println("PASS production-key $version check/download/activate/pin, first-frame retry, actual masked PNG, partial receipt with matching image hash")
         }
         val key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val publicKey = key.public.encoded.takeLast(32).toByteArray()

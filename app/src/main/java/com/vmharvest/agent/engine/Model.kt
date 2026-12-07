@@ -52,6 +52,8 @@ data class Match(
     // --- color 判据（对齐桌面 rules.py::bright_ratio）----------------------
     /** 亮度 ≥ 这个值的像素占比 ≤ [brightRatioMax] 时认为命中。 */
     val brightRatioMax: Float = 0.08f,
+    val brightRatio: Float? = null,
+    val ratioTolerance: Float = 0.12f,
     /** 亮度阈值（0~255）。 */
     val brightness: Int = 120,
 ) {
@@ -90,6 +92,8 @@ data class Match(
                     Match(
                         by = "color",
                         region = region,
+                        brightRatio = if (json.has("bright_ratio")) json.getDouble("bright_ratio").toFloat() else null,
+                        ratioTolerance = json.optDouble("ratio_tolerance", 0.12).toFloat(),
                         brightRatioMax = json.optDouble("bright_ratio_max", 0.08)
                             .toFloat().coerceIn(0f, 1f),
                         brightness = json.optInt("brightness", 120).coerceIn(0, 255),
@@ -159,6 +163,11 @@ data class Step(
     /** scroll_shots 专用。 */
     val scrollMax: Int = 4,
     val scrollSame: Int = 2,
+    val listRegion: Rect? = null,
+    val itemRegion: Rect? = null,
+    val firstItemRegion: Rect? = null,
+    val continueColors: List<Int> = emptyList(),
+    val endMarker: List<Triple<Int, Int, Int>> = emptyList(),
     /**
      * 点击点相对识别结果中心的位移（流程项 `overrides.offset`）。
      *
@@ -187,6 +196,10 @@ data class Step(
      * 没有这一级指向这种流程项的跳转会全部落空。
      */
     val originBlock: String = "",
+    val unless: Match? = null,
+    val imageGroup: String = "",
+    val fallbackText: String = "",
+    val confirmAttempts: Int = 0,
     // --- 视觉检测（对齐 vmharvest/rules.py 的 detect / detect_tap）---------
     /**
      * `detect` / `detect_tap` 要找的类别名，对应模型清单里的 `labels`。
@@ -202,7 +215,44 @@ data class Step(
     val visionTask: String = "ordered_match",
     /** 两个点之间等多久：第一下点完界面要反应，太快会打在还没换好的一屏上。 */
     val perPointWait: Double = 0.35,
+    val stage: String = "",
+    val stageRoute: String = "auto",
+    val options: JSONObject? = null,
 ) {
+    fun withScroll(json: JSONObject): Step {
+        fun region(key: String, previous: Rect?) =
+            if (json.has(key)) json.optJSONArray(key)?.let(Rect::parse) else previous
+        val colors = json.optJSONArray("continue_colors")
+        val marker = json.optJSONArray("end_marker")
+        val next = copy(
+            fromPoint = json.optJSONArray("from")?.let { it.getInt(0) to it.getInt(1) } ?: fromPoint,
+            toPoint = json.optJSONArray("to")?.let { it.getInt(0) to it.getInt(1) } ?: toPoint,
+            durationMs = json.optInt("duration_ms", durationMs),
+            shotName = json.optString("file", shotName),
+            scrollMax = json.optInt("max", scrollMax), scrollSame = json.optInt("same", scrollSame),
+            listRegion = region("list_region", listRegion), itemRegion = region("item_region", itemRegion),
+            firstItemRegion = region("first_item_region", firstItemRegion),
+            continueColors = colors?.let { arr -> (0 until arr.length()).map { rgb(arr.getString(it)) } } ?: continueColors,
+            endMarker = marker?.let { arr -> (0 until arr.length()).map { i ->
+                val p = arr.getJSONArray(i)
+                Triple(p.getInt(0), p.getInt(1), rgb(p.getString(2)))
+            } } ?: endMarker,
+        )
+        require(next.scrollMax in 1..20 && next.scrollSame in 1..next.scrollMax)
+        require(next.shotName.contains("{n}") && next.shotName.replace("{n}", "1").matches(Regex("[A-Za-z0-9_.-]+[.]png")))
+        require(next.endMarker.isEmpty() || (next.endMarker.size in 4..36 &&
+            next.endMarker.all { (x, y, _) -> x in 0..64 && y in 0..64 }))
+        return next
+    }
+
+    private fun rgb(text: String): Int {
+        require(text.matches(Regex("#[0-9a-fA-F]{6}")))
+        return text.drop(1).toInt(16)
+    }
+
+    fun reportsStage(): Boolean = action == "report_stage" ||
+        thenSteps.any { it.reportsStage() } || elseSteps.any { it.reportsStage() }
+
     /** 这一步会产出的文件名（滚动截图按 max 展开）。 */
     fun shotTemplates(): List<String> = when (action) {
         "scroll_shots" -> (1..maxOf(1, scrollMax)).map { shotName.replace("{n}", pad(it)) }
@@ -220,9 +270,15 @@ data class Step(
             val step = Step(
                 name = name,
                 action = action,
+                options = json.optJSONObject("options"),
+                stage = json.optString("stage").trim(),
+                stageRoute = json.optString("stage_route", "auto"),
                 match = json.optJSONObject("match")?.let { Match.parse(it) },
                 expect = json.optJSONObject("expect")?.let { Match.parse(it) },
                 whenMatch = json.optJSONObject("when")?.let { Match.parse(it) },
+                unless = json.optJSONObject("unless")?.let { Match.parse(it) },
+                imageGroup = json.optString("image_group").trim(),
+                fallbackText = json.optString("fallback_text").trim(),
                 key = json.optString("key"),
                 text = json.optString("text"),
                 // input 的填写内容也接受 text（老写法），新写法用 value
@@ -249,8 +305,8 @@ data class Step(
                 scrollSame = json.optInt("same", 2),
                 offset = json.optJSONArray("offset")?.let { it.optInt(0) to it.optInt(1) },
                 // branch：子步骤是内联的，递归解析
-                thenSteps = parseStepArray(json.optJSONArray("then_steps")),
-                elseSteps = parseStepArray(json.optJSONArray("else_steps")),
+                thenSteps = parseStepArray(json.optJSONArray("then") ?: json.optJSONArray("then_steps")),
+                elseSteps = parseStepArray(json.optJSONArray("else") ?: json.optJSONArray("else_steps")),
                 jumpTo = json.optString("jump_to").trim(),
                 thenTo = json.optString("then_to").trim(),
                 elseTo = json.optString("else_to").trim(),
@@ -278,7 +334,8 @@ data class Step(
                     else -> ""
                 }
             }
-            return step.copy(shotName = shotName)
+            val named = step.copy(shotName = shotName)
+            return if (action == "scroll_shots") named.withScroll(json) else named
         }
 
         /** 解析 `then_steps` / `else_steps` 这类内联子步骤数组。 */

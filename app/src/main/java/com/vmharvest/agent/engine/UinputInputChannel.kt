@@ -140,10 +140,12 @@ class UinputInputChannel(
             .also { if (!it) lastError = "tap 写入被拒绝" }
     }
 
-    override fun longPress(x: Int, y: Int, durationMs: Int): Boolean {
+    override fun longPress(x: Int, y: Int, durationMs: Int): Boolean = timedTap(x, y, durationMs.coerceAtLeast(400))
+
+    override fun timedTap(x: Int, y: Int, durationMs: Int): Boolean {
         val d = requireFd()
         if (d < 0) return false
-        return runCatching { UinputNative.longPress(d, x, y, durationMs.coerceAtLeast(400)) }
+        return runCatching { UinputNative.longPress(d, x, y, durationMs) }
             .onFailure { Log.w(TAG, "longPress 异常：${it.message}") }
             .getOrDefault(false)
     }

@@ -156,6 +156,9 @@ class InputChannels(
 
     fun tap(x: Int, y: Int): Boolean = execute("tap", touch = true) { it.tap(x, y) }
 
+    fun timedTap(x: Int, y: Int, durationMs: Int): Boolean =
+        execute("tap", touch = true) { it.timedTap(x, y, durationMs) }
+
     fun longPress(x: Int, y: Int, durationMs: Int): Boolean =
         execute("longPress", touch = true) { it.longPress(x, y, durationMs) }
 

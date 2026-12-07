@@ -36,6 +36,7 @@ interface InputChannel {
     fun connect(): Boolean = true
 
     fun tap(x: Int, y: Int): Boolean
+    fun timedTap(x: Int, y: Int, durationMs: Int): Boolean = swipe(x, y, x, y, durationMs)
 
     fun longPress(x: Int, y: Int, durationMs: Int): Boolean
 

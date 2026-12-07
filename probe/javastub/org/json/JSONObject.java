@@ -82,6 +82,12 @@ public class JSONObject {
         return fallback;
     }
 
+    public String getString(String name) {
+        Object value = get(name);
+        if (!(value instanceof String)) throw new JSONException("not a string: " + name);
+        return (String) value;
+    }
+
     public JSONObject getJSONObject(String name) {
         JSONObject v = optJSONObject(name);
         if (v == null) throw new JSONException("JSONObject[" + name + "] not found");

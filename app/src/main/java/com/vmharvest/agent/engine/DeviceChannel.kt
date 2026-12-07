@@ -2,6 +2,27 @@ package com.vmharvest.agent.engine
 
 import com.vmharvest.agent.RootShell
 import kotlin.math.roundToInt
+import kotlin.random.Random
+
+internal class InputPacer(
+    level: Int,
+    private val shouldStop: () -> Boolean = { false },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val wait: (Long) -> Unit = { waitForCapture(it, shouldStop) },
+) {
+    private val intervalMs = level * 100L
+    private var lastInput: Long? = null
+
+    @Synchronized
+    fun beforeInput() {
+        if (intervalMs == 0L) return
+        checkCaptureActive(shouldStop)
+        val now = nowMs()
+        val missing = lastInput?.let { it + intervalMs - now } ?: 0L
+        if (missing > 0) wait(missing + Random.nextLong(missing / 5 + 1))
+        lastInput = nowMs()
+    }
+}
 
 /**
  * 设备通道：把脚本坐标换算成设备坐标，再交给 [InputChannels] 里的具体通道。
@@ -32,6 +53,12 @@ class DeviceChannel(
 
     /** 输入注入通道。 */
     private val inputs: InputChannels = inputChannels ?: InputChannels(root, log)
+    private var inputPacer = InputPacer(0)
+    var contactMs = 0
+
+    fun setInputPace(level: Int, shouldStop: () -> Boolean) {
+        inputPacer = InputPacer(level, shouldStop)
+    }
 
     /** 当前实际生效的输入通道名（界面/日志展示用）。 */
     val inputChannelName: String get() = inputs.active.name
@@ -62,30 +89,49 @@ class DeviceChannel(
         return x to y
     }
 
-    fun tap(x: Int, y: Int) {
+    fun tap(x: Int, y: Int): Boolean {
+        inputPacer.beforeInput()
         val (ax, ay) = map(x to y)
-        inputs.tap(ax, ay)
+        return if (contactMs > 0) inputs.timedTap(ax, ay, contactMs) else inputs.tap(ax, ay)
     }
 
-    fun longPress(x: Int, y: Int, durationMs: Int) {
+    fun longPress(x: Int, y: Int, durationMs: Int): Boolean {
+        inputPacer.beforeInput()
         val (ax, ay) = map(x to y)
-        inputs.longPress(ax, ay, durationMs)
+        return inputs.longPress(ax, ay, durationMs)
     }
 
-    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean {
+        inputPacer.beforeInput()
         val (ax1, ay1) = map(x1 to y1)
         val (ax2, ay2) = map(x2 to y2)
-        inputs.swipe(ax1, ay1, ax2, ay2, durationMs)
+        return inputs.swipe(ax1, ay1, ax2, ay2, durationMs)
     }
 
-    fun key(code: String) = inputs.key(code)
+    fun key(code: String): Boolean {
+        inputPacer.beforeInput()
+        return inputs.key(code)
+    }
 
     /** 直接发 Android 键码（`match.by="press"` 用，比如 Esc=111）。 */
-    fun keyCode(code: Int) = inputs.keyCode(code)
+    fun keyCode(code: Int): Boolean {
+        inputPacer.beforeInput()
+        return inputs.keyCode(code)
+    }
 
-    fun inputText(text: String) = inputs.inputText(text)
+    fun inputText(text: String): Boolean {
+        inputPacer.beforeInput()
+        return inputs.inputText(text)
+    }
 
     // --- 以下仍走 root shell：这些没有别的实现 ---------------------------
+
+    fun motion(phase: String, point: Pair<Int,Int>) {
+        require(phase in setOf("DOWN","MOVE","UP"))
+        if (phase == "DOWN") inputPacer.beforeInput()
+        val (x,y) = map(point)
+        check(root.run("input","motionevent",phase,x.toString(),y.toString()).ok) { "设备未接收触摸手势 $phase" }
+    }
 
     fun screencap(): ByteArray = root.screenshot()
 
