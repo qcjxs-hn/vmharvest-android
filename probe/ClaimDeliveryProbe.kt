@@ -30,14 +30,31 @@ fun main(args: Array<String>) {
     check(capture.photos.mkdirs())
     val samples = when (mode) {
         "empty" -> emptyList()
+        "series" -> listOf("bag_10.png", "bag_2.png", "bag_3.png")
         "upload" -> listOf("screen-1.png", "screen-2.png")
         "published" -> listOf("02_inventory.png", "05_pets.png", "07_appearance.png", "12_welfare.png",
             "01_role_info.png", "unmapped-fixture.png", "task_failure.png")
         else -> listOf("screen-1.png")
     }
     for (name in samples) {
-        File(root, "fixture.png").copyTo(File(capture.photos, name))
+        File(root, if (mode == "series") name else "fixture.png").copyTo(File(capture.photos, name))
         capture.record(name, if (mode == "published") "" else category)
+    }
+    if (mode == "series") {
+        val ocr = OcrEngine()
+        val rules = org.json.JSONArray()
+        val rule = org.json.JSONObject("""{"fieldKey":"items","fieldName":"物品","source":"bag_{n}.png; bag_2.png",
+            "items":{"rows":1,"columns":2,"combine":"all","aggregate":"unique","textBox":[0,500,1000,1000],"filters":[
+            {"type":"color","colors":["#ff0000"],"box":[0,0,500,500],"coverage":95,"tolerance":0},
+            {"type":"icon","box":[500,0,1000,500],"signature":"","tolerance":0}]}}""")
+        rule.getJSONObject("items").getJSONArray("filters").getJSONObject(1).put("signature","00ff00".repeat(64))
+        rules.put(rule)
+        val count = org.json.JSONObject(rule.toString()).put("fieldKey", "count").put("fieldName", "命中数")
+        count.getJSONObject("items").put("aggregate", "count")
+        rules.put(count)
+        val fields = ResultOcr(rules, ocr)
+        for (name in samples + "bag_2.png") fields.onImage(name, capture)
+        check(ocr.reads == listOf(10, 2, 2))
     }
     if (mode == "fields" || mode == "retry") {
         val source = File(capture.photos, "screen-1.png")
@@ -56,7 +73,7 @@ fun main(args: Array<String>) {
     cancel.observe(client.heartbeat("processing", false, claim.taskId))
     check(cancel.cancelled == (mode == "cancel"))
     val status = when (mode) {
-        "success", "upload", "retry", "published", "commit" -> "success"
+        "success", "upload", "retry", "published", "commit", "series" -> "success"
         else -> "failed"
     }
     val reason = when (mode) {

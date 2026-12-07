@@ -34,6 +34,7 @@ def compile_probe(root, out):
                     "-jvm-target", "17", "-classpath", cp, "-d", str(out),
                     str(sources / "DispatcherClient.kt"), str(sources / "ClaimDelivery.kt"), str(sources / "ClaimFinalizer.kt"),
                     str(sources / "CaptureProgram.kt"), str(sources / "CaptureDecisions.kt"),
+                    str(sources / "ResultOcr.kt"), *map(str, (root / "probe/conditional").glob("*.kt")),
                     str(root / "probe/ClaimDeliveryProbe.kt")], check=True)
     return ["java", "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-cp", cp, "com.vmharvest.agent.ClaimDeliveryProbeKt"]
 
@@ -56,6 +57,7 @@ def verify(dispatcher, tmp, java, only_game=None):
              (9004, "retry", "role_info", "done", 1), (9004, "published", "inventory", "done", 4),
              (9004, "commit", "role_info", "done", 1), (9001, "success", "role_info", "failed", 1),
              (9005, "success", "bag", "failed", 1), (9004, "fields", "role_info", "failed", 1)]
+    cases.append((9004, "series", "inventory", "done", 3))
     config_path = tmp / "mobile.json"
     config_path.write_text(json.dumps({
         "data_dir": "mobile-data", "encryption_key": Fernet.generate_key().decode(),
@@ -96,6 +98,19 @@ def verify(dispatcher, tmp, java, only_game=None):
     base = f"http://127.0.0.1:{server.server_port}/internal/mobile"
     sample = png()
     (tmp / "fixture.png").write_bytes(sample)
+    from PIL import Image, ImageDraw
+    series = []
+    for page in (2, 3, 10):
+        image = Image.new("RGB", (40, 20))
+        paint = ImageDraw.Draw(image)
+        if page != 3:
+            paint.rectangle((0,0,9,9), fill="red")
+            paint.rectangle((10,0,19,9), fill="lime")
+        paint.rectangle((0,10,19,19), fill=(0,0,page))
+        paint.rectangle((20,0,29,9), fill="red")  # Lacks the icon.
+        file = tmp / f"bag_{page}.png"
+        image.save(file)
+        series.append(file.read_bytes())
     try:
         for game, mode, category, expected, image_count in cases:
             if only_game is not None and only_game != game:
@@ -147,6 +162,8 @@ def verify(dispatcher, tmp, java, only_game=None):
             assert (receipt["status"], len(receipt["images"])) == (expected, image_count), receipt
             if mode in {"fields", "retry"}:
                 assert receipt["properties"] == [{"fieldKey": "level", "fieldName": "等级", "fieldValue": "0"}], receipt
+            if mode == "series":
+                assert {p["fieldKey"]: p["fieldValue"] for p in receipt["properties"]} == {"count":"2", "items":"2\n10"}
             if mode == "fields":
                 assert [entry["path"] for entry in receipt["diagnostics"]] == ["task_failure.png"], receipt
                 assert all("task_failure" not in row["path"] for row in receipt["images"])
@@ -161,7 +178,7 @@ def verify(dispatcher, tmp, java, only_game=None):
             assert len(terminal) == 1, (mode, callbacks.events)
             assert len(terminal[0]["data"]["content"]["images"]) == image_count, terminal
             for url in terminal[0]["data"]["content"]["images"]:
-                assert objects.fetch(url) == sample
+                assert objects.fetch(url) in (series if mode == "series" else [sample])
             if receipt.get("cleanup_status") == "pending":
                 assert not service.mobile.store.available(device)
                 if mode == "commit":

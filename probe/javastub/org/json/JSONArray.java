@@ -15,6 +15,12 @@ public class JSONArray {
 
     JSONArray(List<Object> values) { this.values = values; }
 
+    public JSONArray(java.util.Collection<?> values) { this.values = new ArrayList<>(values); }
+
+    public String getString(int index) { return (String) get(index); }
+
+    public long getLong(int index) { return ((Number) get(index)).longValue(); }
+
     public int length() { return values.size(); }
 
     public Object opt(int index) {

@@ -46,6 +46,8 @@ public class JSONObject {
         return fallback;
     }
 
+    public int getInt(String name) { return ((Number) get(name)).intValue(); }
+
     public int optInt(String name) { return optInt(name, 0); }
 
     public long optLong(String name, long fallback) {
@@ -238,12 +240,20 @@ public class JSONObject {
                 for (Map.Entry<String, Object> entry : ((JSONObject) value).map.entrySet()) {
                     if (!first) sb.append(',');
                     first = false;
-                    sb.append('"').append(entry.getKey()).append("\":").append(write(entry.getValue()));
+                    sb.append(write(entry.getKey())).append(":").append(write(entry.getValue()));
                 }
                 return sb.append('}').toString();
             }
             if (value instanceof JSONArray) return ((JSONArray) value).toString();
-            if (value instanceof String) return '"' + ((String) value).replace("\"", "\\\"") + '"';
+            if (value instanceof String) {
+                StringBuilder out = new StringBuilder("\"");
+                for (char c : ((String) value).toCharArray()) {
+                    if (c == '"' || c == '\\') out.append('\\').append(c);
+                    else if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+                return out.append('"').toString();
+            }
             return String.valueOf(value);
         }
     }
