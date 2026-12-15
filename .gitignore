@@ -43,3 +43,6 @@ probe/*/**/*.png
 probe/shots/
 probe/script-pull/
 probe/javastub/**/*.class
+
+# Per-ABI delivery artifacts
+/dist/

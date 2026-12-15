@@ -26,7 +26,10 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
     val started = File(dir, "started")
     private val recorded = if (index.isFile) JSONObject(index.readText()) else JSONObject()
 
-    fun record(name: String, category: String, step: String = "") {
+    private fun categoryOf(name: String) = recorded.optJSONObject(name)?.getString("category") ?: recorded.optString(name)
+    private fun groupOf(name: String) = recorded.optJSONObject(name)?.getString("group").orEmpty().ifBlank { categoryOf(name) }
+
+    fun record(name: String, category: String, step: String = "", group: String = "") {
         val image = File(photos, name)
         require(image.canonicalFile.toPath().startsWith(photos.canonicalFile.toPath()))
         val stem = image.nameWithoutExtension.lowercase(java.util.Locale.ROOT)
@@ -38,7 +41,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
             matches.isEmpty() && selected.size == 1 -> selected.first()
             else -> ""
         }
-        recorded.put(name, resolved)
+        recorded.put(name, if (group.isBlank()) resolved else JSONObject().put("category", resolved).put("group", group))
         writeAtomic(index, recorded.toString())
     }
 
@@ -56,16 +59,22 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
         writeAtomic(fieldFile, fields.toString())
     }
 
-    fun recordPage(rule: JSONObject, name: String, values: List<String>, failed: String?, file: File) {
+    fun recordPage(rule: JSONObject, name: String, values: List<String>, failed: String?, file: File,
+                   priority: Int? = null) {
         val key = rule.getString("fieldKey")
         val row = fields.optJSONObject(key)?.takeIf { it.has("pages") }
             ?: JSONObject().put("fieldKey", key).put("fieldName", rule.getString("fieldName"))
                 .put("aggregate", rule.optJSONObject("items")?.optString("aggregate", "list") ?: "list")
                 .put("pages", JSONObject())
         val page = JSONObject().put("values", JSONArray(values))
+        if (priority != null) {
+            page.put("sourcePriority", priority)
+            if (!rule.has("items")) row.put("aggregate", "first")
+        }
+        row.put("returnEmpty", rule.optBoolean("returnEmpty", false))
         if (failed != null) {
             page.put("message", failed)
-            if (file.isFile) rememberFailure { file.readBytes() }
+            if (priority == null && file.isFile) rememberFailure { file.readBytes() }
         }
         row.getJSONObject("pages").put(name, page)
         fields.put(key, row)
@@ -84,21 +93,30 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
         val digits = Regex("[0-9]+")
         val names = pages.keys().asSequence().sortedWith(compareBy<String>(
             { name -> digits.replace(name) { it.value.trimStart('0').padStart(255, '0') } }, { it }))
+        val winner = pages.keys().asSequence().map { pages.getJSONObject(it) }
+            .filter { it.has("sourcePriority") && (it.getJSONArray("values").length() > 0 ||
+                (mode == "count" && !it.has("message"))) }.minOfOrNull { it.getInt("sourcePriority") }
         var readable = false
         for (name in names) {
             val page = pages.getJSONObject(name)
+            if (winner != null && page.optInt("sourcePriority", -1) != winner) continue
             val matches = page.getJSONArray("values")
             for (i in 0 until matches.length()) values.add(matches.getString(i))
             if (!page.has("message") || matches.length() > 0) readable = true
-            if (page.has("message")) errors.put(JSONObject().put("fieldKey", key).put("source", name)
-                .put("message", page.getString("message")))
+            if (page.has("message") && !(mode == "first" && winner != null)) {
+                errors.put(JSONObject().put("fieldKey", key).put("source", name).put("message", page.getString("message")))
+                val source = File(photos, name)
+                if (page.has("sourcePriority") && source.isFile && source.canonicalFile.toPath().startsWith(photos.canonicalFile.toPath()))
+                    rememberFailure { source.readBytes() }
+            }
         }
         val value = when (mode) {
+            "first" -> values.firstOrNull().orEmpty()
             "count" -> if (readable) values.size.toString() else ""
             "unique" -> values.distinct().joinToString("\n")
             else -> values.joinToString("\n")
         }
-        if (value.isNotEmpty()) properties.put(JSONObject().put("fieldKey", key)
+        if (value.isNotEmpty() || row.optBoolean("returnEmpty", false)) properties.put(JSONObject().put("fieldKey", key)
             .put("fieldName", row.getString("fieldName")).put("fieldValue", value))
     }
 
@@ -210,12 +228,12 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
 
     fun prepared(): Boolean = pending.isFile
 
-    fun isSelectedImage(name: String): Boolean = recorded.optString(name) in selected
+    fun isSelectedImage(name: String): Boolean = categoryOf(name) in selected
 
     fun prepare(captureStatus: String, stopReason: String, log: (String) -> Unit) {
         if (prepared()) return
         recoverUnindexed(log)
-        val unmapped = recorded.keys().asSequence().filter { recorded.optString(it).isBlank() }.toList()
+        val unmapped = recorded.keys().asSequence().filter { categoryOf(it).isBlank() }.toList()
         if (unmapped.isNotEmpty()) log("缺少可确认的图片分类：" + unmapped.take(12).joinToString())
         val names = mutableSetOf<String>()
         val descriptors = JSONArray()
@@ -230,11 +248,14 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
         }
         var lostFiles = 0
         var missingCategories = 0
+        val rules = ImageCollage.rules(photos)
         selected.forEachIndexed { i, category ->
             val files = JSONArray()
             var serial = 1
-            for (name in recorded.keys().asSequence().filter { recorded.optString(it) == category }) {
-                val file = File(photos, name)
+            val originals = recorded.keys().asSequence().filter { categoryOf(it) == category }.toList()
+            for (file in ImageCollage.plan(photos, category, originals, ::groupOf, rules, { lostFiles++; log(it) })) {
+                val relative = file.relativeTo(photos).invariantSeparatorsPath
+                val name = if (relative.startsWith(".collages/")) file.name else relative
                 val (sha, md5) = try {
                     require(file.canonicalFile.toPath().startsWith(photos.canonicalFile.toPath()) && file.isFile && file.length() > 0)
                     checksums(file)
@@ -250,7 +271,7 @@ internal class ClaimDelivery(val dir: File, private val claim: DispatcherClient.
                 }
                 names.add(wire)
                 descriptors.put(JSONObject().put("path", wire).put("size", file.length()).put("sha256", sha).put("md5", md5))
-                paths.put(wire, name)
+                paths.put(wire, relative)
                 files.put(wire)
                 images.put(wire)
             }

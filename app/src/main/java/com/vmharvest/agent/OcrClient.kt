@@ -23,7 +23,8 @@ class OcrClient(
     }
 
     /** 一个文字块：文本 + 归一化到截图像素坐标的外框。 */
-    data class Block(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    data class Block @JvmOverloads constructor(val text: String, val left: Int, val top: Int, val right: Int,
+                                              val bottom: Int, val score: Float = 1f) {
         val centerX: Int get() = (left + right) / 2
         val centerY: Int get() = (top + bottom) / 2
         fun inRegion(x1: Int, y1: Int, x2: Int, y2: Int): Boolean =
@@ -75,6 +76,7 @@ class OcrClient(
                             top = box.optInt(1),
                             right = box.optInt(2),
                             bottom = box.optInt(3),
+                            score = item.optDouble("score", 1.0).toFloat(),
                         ),
                     )
                 }

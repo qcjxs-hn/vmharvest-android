@@ -41,6 +41,7 @@ class Session(
     private val log: (String) -> Unit,
     private val shouldStop: () -> Boolean,
     val interaction: Interaction = Interaction(),
+    val speed: SpeedSpec = SpeedSpec(),
 ) {
     private var lastContact: Pair<Int, Int>? = null
 
@@ -82,6 +83,7 @@ class Session(
      * 和桌面 `session.vision` 的语义一致：**不静默成功**。
      */
     var vision: VisionClient? = null
+    var recordProperty: (org.json.JSONObject,String)->Unit = { _,_ -> }
 
     /** 按键表（`keymap.<game>.json` 的 keys）；空表示没有这张表。 */
     var pressKeys: Map<String, String> = emptyMap()
@@ -100,14 +102,32 @@ class Session(
     // --- 观察 -------------------------------------------------------------
 
     /** 截一张图并跑 OCR，更新 [lastBlocks]。 */
-    fun observe(): List<OcrClient.Block> {
+    fun observe(region: Rect? = null): List<OcrClient.Block> {
         val png = observationFrame()
         lastFrame = png
         ensureRunning()
-        val blocks = if (!ocrEnabled) emptyList() else ocr.recognize(png)
+        val blocks = if (!ocrEnabled) emptyList() else if (region == null) ocr.recognize(png) else {
+            val image = requireNotNull(android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size))
+            try {
+                val l = region.left.coerceIn(0, image.width)
+                val t = region.top.coerceIn(0, image.height)
+                val r = region.right.coerceIn(l, image.width)
+                val b = region.bottom.coerceIn(t, image.height)
+                require(r > l && b > t) { "OCR 区域超出画面" }
+                val crop = android.graphics.Bitmap.createBitmap(image, l, t, r-l, b-t)
+                try {
+                    val bytes = java.io.ByteArrayOutputStream().use { out ->
+                        check(crop.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)); out.toByteArray()
+                    }
+                    ocr.recognize(bytes).map { it.copy(left=it.left+l, right=it.right+l, top=it.top+t, bottom=it.bottom+t) }
+                } finally { if (crop !== image) crop.recycle() }
+            } finally { image.recycle() }
+        }
         lastBlocks = blocks
         return blocks
     }
+
+    fun recognize(png: ByteArray): List<OcrClient.Block> = ocr.recognize(png)
 
     /** 最近一帧原始 PNG，`color` 判据要用。 */
     @Volatile
@@ -188,7 +208,7 @@ class Session(
                         Rect(block.left, block.top, block.right, block.bottom).intersects(r)
                     } ?: true
                     if (!regionOk) return@filter false
-                    // OcrClient.Block 没有 score，min_score 暂不参与筛选
+                    if (block.score < match.scoreMin) return@filter false
                     val haystack = normalize(block.text)
                     if (match.contains) haystack.contains(wanted) else haystack == wanted
                 }.minWithOrNull(compareBy({ it.top }, { it.left }))
@@ -226,7 +246,7 @@ class Session(
     fun waitFor(match: Match, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline && !stopped()) {
-            lastBlocks = emptyList()          // 强制重新观察
+            observe()
             if (find(match) != null) return true
             waitMs(800)
         }
@@ -342,7 +362,7 @@ class Session(
 
     fun inputText(text: String) {
         ensureRunning()
-        channel.inputText(text)
+        check(channel.inputText(text)) { "设备未接收文本输入" }
     }
 
     fun launch(packageName: String, activity: String) {
@@ -357,7 +377,6 @@ class Session(
 
     fun observationFrame(): ByteArray {
         val png = screencap()
-        if (!interaction.naturalClick && !interaction.confirmScreen) return png
         val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size, options)
         if (options.outWidth == width && options.outHeight == height) return png

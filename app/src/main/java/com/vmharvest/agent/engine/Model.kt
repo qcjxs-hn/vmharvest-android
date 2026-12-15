@@ -218,6 +218,13 @@ data class Step(
     val stage: String = "",
     val stageRoute: String = "auto",
     val options: JSONObject? = null,
+    val explicitAfterWait: Boolean = false,
+    val explicitRetries: Boolean = false,
+    val dynamicField: String = "",
+    val scanSkip: List<Rect> = emptyList(),
+    val scanMaxScroll: Int = 3,
+    val afterText: String = "",
+
 ) {
     fun withScroll(json: JSONObject): Step {
         fun region(key: String, previous: Rect?) =
@@ -271,6 +278,12 @@ data class Step(
                 name = name,
                 action = action,
                 options = json.optJSONObject("options"),
+                explicitAfterWait = json.has("after_wait"),
+                explicitRetries = json.has("retries"),
+                dynamicField = json.optJSONObject("dynamic")?.optString("field").orEmpty(),
+                scanSkip = json.optJSONArray("skip")?.let(ShotRegions::rectangles) ?: emptyList(),
+                scanMaxScroll = json.optInt("max_scroll", 3),
+                afterText = json.optString("after_text"),
                 stage = json.optString("stage").trim(),
                 stageRoute = json.optString("stage_route", "auto"),
                 match = json.optJSONObject("match")?.let { Match.parse(it) },
@@ -285,7 +298,7 @@ data class Step(
                 inputValue = json.optString("value").ifBlank { json.optString("text") },
                 seconds = json.optDouble("seconds", 1.0),
                 afterWait = json.optDouble("after_wait", 0.5),
-                timeout = json.optDouble("timeout", 10.0),
+                timeout = json.optDouble("timeout", if (action == "wait_code") 120.0 else if (action == "scan_tap") 30.0 else 10.0),
                 shotName = json.optString("file"),
                 shotRegions = ShotRegions.parse(json),
                 category = json.optString("category"),
@@ -334,6 +347,18 @@ data class Step(
                     else -> ""
                 }
             }
+            if (action == "scan_tap") {
+                require(step.match?.by == "ocr" && step.match.region != null && step.match.text.isNotBlank()) {
+                    "scan_tap 需要 OCR match、region 和目标文字"
+                }
+                require((step.fromPoint == null) == (step.toPoint == null)) { "scan_tap 的 from/to 必须一起提供" }
+                require(step.scanMaxScroll in 1..20) { "max_scroll 必须在 1~20" }
+                require(!json.has("wheel") || json.optInt("wheel") == 0) { "Android scan_tap 翻页请使用 from/to 滑动" }
+            }
+            if (action == "input_by_ocr") require(step.match?.by == "ocr") { "input_by_ocr 需要 OCR match" }
+            require(step.timeout.isFinite() && step.timeout >= 0 && step.afterWait.isFinite() && step.afterWait >= 0) {
+                "步骤 timeout/after_wait 必须为非负有限数"
+            }
             val named = step.copy(shotName = shotName)
             return if (action == "scroll_shots") named.withScroll(json) else named
         }
@@ -341,11 +366,7 @@ data class Step(
         /** 解析 `then_steps` / `else_steps` 这类内联子步骤数组。 */
         private fun parseStepArray(array: JSONArray?): List<Step> {
             if (array == null) return emptyList()
-            return (0 until array.length()).mapNotNull { i ->
-                array.optJSONObject(i)?.let {
-                    runCatching { parse(it) }.getOrNull()
-                }
-            }
+            return (0 until array.length()).map { i -> parse(array.getJSONObject(i)) }
         }
     }
 }

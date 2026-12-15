@@ -7,6 +7,7 @@ import java.util.Map;
 
 /** 离线校验用的最小 JSON 值实现（行为对齐 Android org.json）。 */
 public class JSONObject {
+    public static final Object NULL = null;
     protected final Map<String, Object> map = new LinkedHashMap<>();
 
     public JSONObject() {}

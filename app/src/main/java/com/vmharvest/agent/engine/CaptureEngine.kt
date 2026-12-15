@@ -27,7 +27,7 @@ class CaptureEngine(
     private val outputDir: File,
     private val log: (String) -> Unit,
     private val shouldStop: () -> Boolean,
-    private val onShot: (String, String, String) -> Unit = { _, _, _ -> },
+    private val onShot: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     private val businessMenu: ((List<String>) -> String?)? = null,
     /**
      * 视觉检测客户端。null = 没配/没开 → `detect` / `vision_sequence`
@@ -36,6 +36,11 @@ class CaptureEngine(
     private val vision: com.vmharvest.agent.VisionClient? = null,
     private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
     private val reportStage: ((String) -> Boolean)? = null,
+    private val taskFields: TaskFields = TaskFields(),
+    private val awaitCode: ((Double) -> Boolean)? = null,
+    private val python: ((Session) -> Result)? = null,
+    private val recordProperty: (org.json.JSONObject,String)->Unit = { _,_ -> },
+    private val reviewFailure: ((Session)->Unit)? = null,
 ) {
 
     companion object {
@@ -84,11 +89,13 @@ class CaptureEngine(
             log = log,
             shouldStop = shouldStop,
             interaction = script.interaction,
+            speed = script.speed,
         )
         session.setReference(script.game.width, script.game.height)
         session.dismissRules = script.dismiss
         session.pressKeys = script.pressKeys
         session.vision = vision
+        session.recordProperty = recordProperty
 
         val launchConfig = script.launch
         log("数据来源：${script.sources.describe()}")
@@ -108,6 +115,7 @@ class CaptureEngine(
         }
 
         // 3) 执行流程
+        python?.let { reportStage?.invoke("capturing"); return it(session) }
         val selected = script.stepsOf(flowName)
         val markers = selected.indices.filter { selected[it].action == "business_action" }
         if (markers.isNotEmpty() && markers != listOf(0)) {
@@ -140,6 +148,8 @@ class CaptureEngine(
             onShot = onShot,
             reportStage = reportStage,
             decisions = decisions,
+            taskFields = taskFields,
+            awaitCode = awaitCode,
         )
         val outcomes = try {
             runner.run(steps)
@@ -152,6 +162,8 @@ class CaptureEngine(
         val categories = runner.shotCategories.entries.filter { it.value.isNotBlank() }
             .groupBy({ it.value }, { it.key })
 
+        if(failed!=null && !shouldStop()) runCatching { reviewFailure?.invoke(session) }
+            .onFailure { log("本地异常分析未完成：${it.javaClass.simpleName}") }
         val stepFailure = failed != null
         val status = when {
             stepFailure -> if (runner.shots.isEmpty()) "failed" else "partial"

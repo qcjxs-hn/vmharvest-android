@@ -163,15 +163,16 @@ class EmbeddedOcr private constructor(
         android.util.Log.d(TAG, "合并后 ${mergedBoxes.size} 个框")
         return mergedBoxes.mapNotNull { srcBox ->
             val crop = cropBox(src, srcBox)
-            val text = runCatching { runRec(crop) }.getOrNull()
+            val result = runCatching { runRec(crop) }.getOrNull()
             crop.recycle()
-            if (text.isNullOrBlank()) null
+            if (result == null || result.text.isBlank()) null
             else OcrClient.Block(
-                text,
+                result.text,
                 srcBox.x,
                 srcBox.y,
                 srcBox.x + srcBox.width,
                 srcBox.y + srcBox.height,
+                result.score,
             )
         }
     }
@@ -367,8 +368,9 @@ class EmbeddedOcr private constructor(
 
     // --- 识别 -------------------------------------------------------------
 
-    private fun runRec(crop: Bitmap): String {
-        if (recChars.isEmpty()) return ""
+    private data class Recognized(val text: String, val score: Float)
+    private fun runRec(crop: Bitmap): Recognized {
+        if (recChars.isEmpty()) return Recognized("",0f)
         // 对齐 RapidOCR::resize_norm_img：
         // 按原长宽比缩放到高 48，**右侧补 0 到目标宽度**，绝不拉伸。
         // 之前直接 createScaledBitmap 到定宽，字被横向压扁，
@@ -416,6 +418,8 @@ class EmbeddedOcr private constructor(
                 fb.get(data)
                 val sb = StringBuilder()
                 var last = -1
+                var confidence = 0.0
+                var characters = 0
                 for (step in 0 until t1) {
                     var best = 0
                     var bestP = data[step * c]
@@ -429,10 +433,10 @@ class EmbeddedOcr private constructor(
                     last = best
                     if (best in recChars.indices) {
                         val ch = recChars[best]
-                        if (ch != "\u0000") sb.append(ch)
+                        if (ch != "\u0000") { sb.append(ch); confidence += bestP; characters++ }
                     }
                 }
-                return sb.toString()
+                return Recognized(sb.toString(),if(characters==0) 0f else (confidence/characters).toFloat())
             }
         }
     }

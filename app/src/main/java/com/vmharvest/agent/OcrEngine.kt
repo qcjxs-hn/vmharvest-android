@@ -87,7 +87,7 @@ class OcrEngine private constructor(
                 .getOrNull()
                 .also { embedded = it }
         } ?: return emptyList()
-        return engine.recognize(png)
+        return engine.recognize(png).filter { it.score >= settings.minScore }
     }
 
     /** 诊断信息，界面上显示用。 */

@@ -91,6 +91,10 @@ class AppConfig(private val context: Context) {
         get() = prefs.getInt("ocr_timeout_ms", 30_000)
         set(value) = prefs.edit().putInt("ocr_timeout_ms", value).apply()
 
+    var localAiOnFailure: Boolean
+        get() = prefs.getBoolean("local_ai_on_failure", false)
+        set(value) = prefs.edit().putBoolean("local_ai_on_failure", value).apply()
+
     var classifyBusinessScreenshots: Boolean
         get() = prefs.getBoolean("classify_business_screenshots", false)
         set(value) = prefs.edit().putBoolean("classify_business_screenshots", value).apply()

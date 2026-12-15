@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- A distinct UID, no INTERNET and no root permission: scripts cannot read Agent tokens. -->
+    <permission android:name="com.vmharvest.agent.PYTHON_RUNTIME" android:protectionLevel="signature" />
+    <application android:allowBackup="false" android:label="VMHarvest Python">
+        <service android:name=".PythonRuntimeService" android:exported="true"
+            android:permission="com.vmharvest.agent.PYTHON_RUNTIME" android:process=":worker" />
+    </application>
+</manifest>

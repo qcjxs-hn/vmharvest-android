@@ -32,7 +32,7 @@ def compile_probe(root, out):
     subprocess.run(["java", "-Xmx384m", "-cp", os.pathsep.join(jars),
                     "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-reflect", "-no-stdlib",
                     "-jvm-target", "17", "-classpath", cp, "-d", str(out),
-                    str(sources / "DispatcherClient.kt"), str(sources / "ClaimDelivery.kt"), str(sources / "ClaimFinalizer.kt"),
+                    str(sources / "DispatcherClient.kt"), str(sources / "LoginCodeChannel.kt"), str(sources / "ClaimDelivery.kt"), str(sources / "ImageCollage.kt"), str(sources / "ClaimFinalizer.kt"),
                     str(sources / "CaptureProgram.kt"), str(sources / "CaptureDecisions.kt"),
                     str(sources / "ResultOcr.kt"), *map(str, (root / "probe/conditional").glob("*.kt")),
                     str(root / "probe/ClaimDeliveryProbe.kt")], check=True)
@@ -57,7 +57,8 @@ def verify(dispatcher, tmp, java, only_game=None):
              (9004, "retry", "role_info", "done", 1), (9004, "published", "inventory", "done", 4),
              (9004, "commit", "role_info", "done", 1), (9001, "success", "role_info", "failed", 1),
              (9005, "success", "bag", "failed", 1), (9004, "fields", "role_info", "failed", 1)]
-    cases.append((9004, "series", "inventory", "done", 3))
+    cases.append((9004, "sms", "role_info", "failed", 1))
+    cases.extend([(9004, "series", "inventory", "done", 3), (9004, "collage", "inventory", "done", 3)])
     config_path = tmp / "mobile.json"
     config_path.write_text(json.dumps({
         "data_dir": "mobile-data", "encryption_key": Fernet.generate_key().decode(),
@@ -86,6 +87,8 @@ def verify(dispatcher, tmp, java, only_game=None):
 
     @app.after_request
     def drop_commit_reply(response):
+        if request.path.endswith("/login-challenge") and response.status_code == 200:
+            service.mobile.store.submit_login_code(request.view_args["identity"], request.view_args["task_id"], "123456")
         if ((faults.get("commit") and request.path.endswith("/complete")) or
                 (faults.get("cleanup") and request.path.endswith("/cleanup"))) and response.status_code == 200:
             faults.clear()
@@ -107,6 +110,7 @@ def verify(dispatcher, tmp, java, only_game=None):
             paint.rectangle((0,0,9,9), fill="red")
             paint.rectangle((10,0,19,9), fill="lime")
         paint.rectangle((0,10,19,19), fill=(0,0,page))
+        paint.rectangle((10,10,19,19), fill=(0,0,page+20))
         paint.rectangle((20,0,29,9), fill="red")  # Lacks the icon.
         file = tmp / f"bag_{page}.png"
         image.save(file)
@@ -162,8 +166,10 @@ def verify(dispatcher, tmp, java, only_game=None):
             assert (receipt["status"], len(receipt["images"])) == (expected, image_count), receipt
             if mode in {"fields", "retry"}:
                 assert receipt["properties"] == [{"fieldKey": "level", "fieldName": "等级", "fieldValue": "0"}], receipt
-            if mode == "series":
-                assert {p["fieldKey"]: p["fieldValue"] for p in receipt["properties"]} == {"count":"2", "items":"2\n10"}
+            if mode in {"series", "collage"}:
+                assert {p["fieldKey"]: p["fieldValue"] for p in receipt["properties"]} == {
+                    "count":"2", "items":"2\n10", "card":"2 · 22\n10 · 30",
+                    "preferred":"10", "missingSource":"22", "unreadableSource":"22"}
             if mode == "fields":
                 assert [entry["path"] for entry in receipt["diagnostics"]] == ["task_failure.png"], receipt
                 assert all("task_failure" not in row["path"] for row in receipt["images"])
@@ -178,7 +184,19 @@ def verify(dispatcher, tmp, java, only_game=None):
             assert len(terminal) == 1, (mode, callbacks.events)
             assert len(terminal[0]["data"]["content"]["images"]) == image_count, terminal
             for url in terminal[0]["data"]["content"]["images"]:
-                assert objects.fetch(url) in (series if mode == "series" else [sample])
+                data = objects.fetch(url)
+                if mode == "collage" and data != sample:
+                    import io
+                    with Image.open(io.BytesIO(data)) as image:
+                        assert image.size == (160, 80)
+                        assert image.getpixel((140, 62))[3] == 0
+                        assert image.getpixel((12, 30))[2] == 2 and image.getpixel((12, 70))[2] == 10
+                else:
+                    assert data in (series if mode == "series" else [sample])
+            if mode == "collage":
+                paths = [row["path"] for row in receipt["images"]]
+                assert sum("collage" in path for path in paths) == 1
+                assert sum("misc" in path for path in paths) == 2
             if receipt.get("cleanup_status") == "pending":
                 assert not service.mobile.store.available(device)
                 if mode == "commit":

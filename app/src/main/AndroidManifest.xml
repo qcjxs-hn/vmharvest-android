@@ -11,6 +11,10 @@
     <!-- 部分 ROM 的 su 守护进程会检查这条；有它授权框会显示得更规范 -->
     <uses-permission android:name="android.permission.ACCESS_SUPERUSER" />
 
+    <permission android:name="com.vmharvest.agent.PYTHON_RUNTIME" android:protectionLevel="signature" />
+    <uses-permission android:name="com.vmharvest.agent.PYTHON_RUNTIME" />
+    <queries><package android:name="com.vmharvest.pythonruntime" /></queries>
+
     <application
         android:allowBackup="false"
         android:label="@string/app_name"

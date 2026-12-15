@@ -17,11 +17,9 @@ object GameScripts {
         require(validKey(key)) { "游戏标识无效" }
         val game = flow.getJSONObject("game")
         require(game.optString("key") == key) { "脚本 game.key 与目录 $key 不一致" }
-        require(!flow.has("python_flows") || flow.optJSONObject("python_flows")?.length() == 0) {
-            "Android 仅支持普通 JSON 流程"
-        }
+        val python = PythonFlowPackage.descriptors(flow)
         val flows = flow.optJSONObject("flows")
-        require(flows != null && flows.keys().asSequence().any { flows.optJSONObject(it) != null }) {
+        require(python.length() > 0 || flows != null && flows.keys().asSequence().any { flows.optJSONObject(it) != null }) {
             "脚本 $key 没有普通 JSON 流程"
         }
         val pkg = game.optString("package")

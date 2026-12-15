@@ -12,6 +12,10 @@
 
 ---
 
+## 0.6.0：PC 共同能力对齐
+
+新增 8 个共用动作、任务字段和速度设置，以及独立 Python 运行时和 Android 本地视觉大模型。主 APK 不包含大模型权重，按架构检查 100 MB 上限。差异、构建、安装及验证范围见 [Android 与 PC 功能对齐](docs/android-pc-parity.md)。
+
 ## 功能
 
 | 能力 | 实现 |
@@ -125,7 +129,7 @@ docs/                              协议与对接文档
 powershell -ExecutionPolicy Bypass -File probe\run-spec-check.ps1
 ```
 
-期望输出 `通过 63 项，失败 0 项`。覆盖脚本解析、失败规则、积木展开、
+期望输出 `通过 102 项，失败 0 项`。覆盖脚本解析、失败规则、积木展开、
 `input.mode` 选路等不依赖设备的部分。
 
 真机输入通道自检（debug 包）：
@@ -147,5 +151,5 @@ adb logcat -s vmharvest-probe
   因此结果最多报 `partial`，报 `success` 会被调度器拒收
 - `match.by` 只支持 `ocr` / `coords` / `key` / `press`，`id`（无障碍 resource-id）恒找不到
 - `input text` 仅支持 ASCII
-- 只认脚本里名为 `full` 的流程，没有则报 `flow_empty`，不会去跑草稿流程
+- 显式 `flow` 优先，否则选择 `full`；不会自动执行第一个草稿流程
 - release 包目前**未签名**

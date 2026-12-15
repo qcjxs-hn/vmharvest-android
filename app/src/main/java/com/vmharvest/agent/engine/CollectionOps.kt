@@ -17,15 +17,17 @@ internal class CollectionOps(
     private val decisions: CaptureDecisions,
     private val record: (String, File, Step) -> Unit,
     private val vars: MutableMap<String,String>,
+    private val taskFields: TaskFields = TaskFields(),
     private val invokeFlow: (String,File) -> Map<String,Pair<File,String>>,
 ) {
     companion object {
         val actions = setOf("identify_page", "anchor_action", "foreach_item", "wait_stable",
-            "read_fields", "input_sequence", "capture_views", "checkpoint")
+            "read_fields", "input_sequence", "capture_views", "checkpoint", "image_collage", "select_slot", "screen_query", "icon_property", "frame_export", "assess_action")
         fun hash(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it) }
     }
 
+    private val beforeFrames = mutableMapOf<String, ByteArray>()
     private val seen = mutableMapOf<String, JSONObject>()
     private val checkpoints = mutableMapOf<String, Pair<File,List<String>>>()
     private val shots = mutableMapOf<String, String>()
@@ -257,6 +259,25 @@ internal class CollectionOps(
                     atomic(file,all.toString().toByteArray())
                 }
             }
+            "select_slot" -> {
+                val field=o.optString("field","role_slot")
+                require(field.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")))
+                val total=o.int("count",0,1,100)
+                val value=requireNotNull(taskFields.get(field)) { "任务缺少选位字段 $field" }.trim()
+                require(value.matches(Regex("[1-9][0-9]{0,2}"))) { "选位必须是从 1 开始的整数" }
+                val position=value.toInt();require(position in 1..total)
+                val ref=o.getJSONArray("reference");require(ref.length()==2)
+                val w=ref.getInt(0);val h=ref.getInt(1);require(w>0 && h>0)
+                val a=Rect.parse(o.getJSONArray("region"))
+                require(a.left>=0 && a.top>=0 && a.right<=w && a.bottom<=h && a.width>0 && a.height>0)
+                val horizontal=o.getString("direction") == "horizontal"
+                require(horizontal || o.getString("direction")=="vertical")
+                val cols=if(horizontal) total else 1;val rows=if(horizontal) 1 else total
+                require(a.width>=cols && a.height>=rows)
+                val x=a.left+(2*((position-1)%cols)+1)*a.width/(2*cols)
+                val y=a.top+(2*((position-1)/cols)+1)*a.height/(2*rows)
+                s.ensureRunning();check(s.tap(x*s.width/w to y*s.height/h)) { "选位点击未被接收" }
+            }
             "input_sequence" -> perform(o.list("actions"))
             "wait_stable" -> stable(o,!o.optBoolean("require_change",true))
             "capture_views" -> views(o)
@@ -265,10 +286,128 @@ internal class CollectionOps(
                 val saved = vars.filterKeys { it in keys }
                 try { items(o) } finally { keys.forEach { vars.remove(it) }; vars.putAll(saved) }
             }
+            "screen_query" -> {
+                val image=queryFrame(o)
+                try {
+                    val query=ScreenQuery(image,s::ensureRunning)
+                    val blocks=if(o.getString("mode")=="text") s.recognize(png(image)) else emptyList()
+                    val result=query.evaluate(o,blocks)
+                    val variable=o.optString("variable","hit");require(variable.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")))
+                    vars[variable]=result.toString();vars[variable+"_count"]=result.length().toString()
+                    val first=result.optJSONObject(0)
+                    for(key in listOf("x","y","text","name","rgb","hsv")) vars[variable+"_"+key]=first?.opt(key)?.toString().orEmpty()
+                    if(first!=null && o.optBoolean("click")) check(s.tap(first.getInt("x")*s.width/image.width to first.getInt("y")*s.height/image.height))
+                    require(result.length()>0 || !o.optBoolean("required")) { "指定区域未找到目标" }
+                } finally { image.recycle() }
+            }
+            "icon_property" -> {
+                val key=o.getString("fieldKey");val label=o.getString("fieldName")
+                require(key.isNotBlank() && label.isNotBlank())
+                val image=queryFrame(o)
+                val result=try { ScreenQuery(image,s::ensureRunning).icon(o) } finally { image.recycle() }
+                require(result.first!=null || !o.optBoolean("required",true)) { "图标属性未命中或多个类别难以区分" }
+                result.first?.let { s.recordProperty(JSONObject().put("fieldKey",key).put("fieldName",label),it) }
+            }
+            "frame_export" -> export(o)
+            "assess_action" -> return assess(o)
             "checkpoint" -> checkpoint(o)
             else -> error("未知积木")
         }
         return null
+    }
+
+    private fun queryFrame(o: JSONObject, data: ByteArray = s.screencap()): android.graphics.Bitmap {
+        val raw=requireNotNull(BitmapFactory.decodeByteArray(data,0,data.size))
+        val ref=o.optJSONArray("reference")
+        val w=ref?.getInt(0) ?: s.width;val h=ref?.getInt(1) ?: s.height
+        require(w>0 && h>0 && w.toLong()*h<=8_000_000) { "参考画面过大" }
+        if(raw.width==w && raw.height==h) return raw
+        return try { android.graphics.Bitmap.createScaledBitmap(raw,w,h,true) } finally { raw.recycle() }
+    }
+    private fun png(image: android.graphics.Bitmap): ByteArray = java.io.ByteArrayOutputStream().use {
+        check(image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it));it.toByteArray()
+    }
+    private fun cut(image: android.graphics.Bitmap,raw: JSONArray?): android.graphics.Bitmap {
+        val r=raw?.let(Rect::parse) ?: Rect(0,0,image.width,image.height)
+        require(r.left>=0 && r.top>=0 && r.width>0 && r.height>0 && r.right<=image.width && r.bottom<=image.height)
+        return android.graphics.Bitmap.createBitmap(image,r.left,r.top,r.width,r.height)
+    }
+    private fun export(o: JSONObject) {
+        val kind=o.optString("format","bmp");require(kind in setOf("bmp","gif"))
+        var name=expand(o.optString("file","capture")).trim()
+        require(name.matches(Regex("[\\p{L}\\p{N}_-][\\p{L}\\p{N}_. -]{0,100}")) && !name.contains(".."))
+        if(!name.endsWith(".$kind",true)) name+=".$kind"
+        val destination=File(output,"exports/$name");destination.parentFile!!.mkdirs()
+        val temp=File.createTempFile(".export-",".tmp",destination.parentFile)
+        val count=if(kind=="gif") o.int("frames",5,2,60) else 1
+        val interval=o.int("interval_ms",250,20,10000)
+        try {
+            temp.outputStream().buffered().use { out ->
+                var gif: FrameExport.Gif?=null
+                for(i in 0 until count) {
+                    s.ensureRunning();if(i>0) s.waitMs(interval.toLong())
+                    val image=queryFrame(o)
+                    val crop=cut(image,o.optJSONArray("region"))
+                    try {
+                        require(crop.width.toLong()*crop.height*count<=64_000_000)
+                        if(kind=="bmp") FrameExport.bmp(crop,out) else {
+                            if(gif==null) gif=FrameExport.Gif(out,crop.width,crop.height)
+                            gif.frame(crop,interval)
+                        }
+                    } finally { if(crop!==image) crop.recycle();image.recycle() }
+                }
+                gif?.finish()
+            }
+            Files.move(temp.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+    }
+    private fun assess(o: JSONObject): String? {
+        val slot=o.getString("slot");require(slot.isNotBlank())
+        val mode=o.optString("mode","check")
+        if(mode=="before") {
+            require(slot in beforeFrames || beforeFrames.size<8) { "尚未检查的操作前画面过多" }
+            beforeFrames[slot]=s.screencap();return null
+        }
+        require(mode in setOf("check","collect"))
+        val beforeData=requireNotNull(beforeFrames.remove(slot)) { "缺少同名操作前画面" }
+        val before=queryFrame(JSONObject(),beforeData)
+        val beforeCrop=cut(before,o.optJSONArray("region"))
+        val feature=try { OutcomeModel.feature(beforeCrop) } finally { if(beforeCrop!==before) beforeCrop.recycle();before.recycle() }
+        val packed=o.optJSONObject("learning")?.optJSONObject("active")
+        packed?.optJSONObject("context")?.let { context ->
+            require(context.optString("slot")==slot && context.getJSONArray("reference").toString()==JSONArray(listOf(s.width,s.height)).toString() &&
+                context.getJSONArray("region").toString()==(o.optJSONArray("region") ?: JSONArray(listOf(0,0,s.width,s.height))).toString()) {
+                "操作名称、区域或参考分辨率与训练样本不一致"
+            }
+        }
+        val model=if(mode=="check" && packed!=null) OutcomeModel(packed) else null
+        val deadline=System.nanoTime()+o.int("timeout_ms",3000,0,60000)*1_000_000L
+        val required=o.int("confirm_frames",2,1,30);val interval=o.int("interval_ms",250,30,10000)
+        var consecutive=0;var result="unknown";var afterData=beforeData
+        do {
+            s.ensureRunning();afterData=s.screencap()
+            val image=queryFrame(JSONObject(),afterData);val crop=cut(image,o.optJSONArray("region"))
+            val after=try { OutcomeModel.feature(crop) } finally { if(crop!==image) crop.recycle();image.recycle() }
+            result=model?.predict(feature,after) ?: "unknown"
+            consecutive=if(result=="success") consecutive+1 else 0
+            if(consecutive>=required) { vars[slot]="success";return null }
+            if(System.nanoTime()>=deadline) break
+            s.waitMs(minOf(interval.toLong(),(deadline-System.nanoTime()).coerceAtLeast(0)/1_000_000))
+        } while(true)
+        if(result=="success") result="unknown"
+        vars[slot]=result
+        if(o.optBoolean("save_pair",true) || mode=="collect") {
+            val folder=File(output,"diagnostics/outcome_"+System.nanoTime()).apply { mkdirs() }
+            for((name,data) in listOf("before" to beforeData,"after" to afterData)) {
+                val image=queryFrame(JSONObject(),data);val crop=cut(image,o.optJSONArray("region"))
+                try { atomic(File(folder,"$name.png"),png(crop)) } finally { if(crop!==image) crop.recycle();image.recycle() }
+            }
+            atomic(File(folder,"region.json"),JSONObject().put("slot",slot).put("reference",JSONArray(listOf(s.width,s.height)))
+                .put("region",o.optJSONArray("region") ?: JSONArray(listOf(0,0,s.width,s.height))).toString().toByteArray())
+        }
+        val target=o.optString(if(result=="failure") "failure_to" else "unknown_to")
+        require(target.isNotBlank()) { "操作尚未确认成功（$result）；未训练时不会授权新动作" }
+        return route(target,o)
     }
 
     private fun route(target: String, options: JSONObject): String {

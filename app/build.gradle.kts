@@ -8,11 +8,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.vmharvest.agent"
-        minSdk = 30          // takeScreenshot 需要 API 30+
+        applicationId = providers.gradleProperty("qaPackage").orNull ?: "com.vmharvest.agent"
+        minSdk = providers.gradleProperty("qaMinSdk").orNull?.toInt() ?: 30          // takeScreenshot 需要 API 30+
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.5.8"
+        versionCode = 103
+        versionName = "0.6.0"
 
         // uinput 注入通道要进原生层：Java 发不了 ioctl，
         // 而 /dev/uinput 的权限位里没有 app 的 gid。
@@ -25,7 +25,7 @@ android {
         ndk {
             // 只打包真机/模拟器都用的两个 ABI：armeabi-v7a 已不在支持范围
             // （脚本依赖的是 arm64 与 x86_64 设备）。
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += (providers.gradleProperty("targetAbi").orNull?.let { listOf(it) } ?: listOf("arm64-v8a", "x86_64"))
         }
     }
 
@@ -37,6 +37,8 @@ android {
     }
 
     ndkVersion = "27.2.12479018"
+
+    sourceSets.getByName("main").jniLibs.srcDir(rootProject.file("build/android-ai/jniLibs"))
 
     buildTypes {
         release {
@@ -58,6 +60,7 @@ android {
     }
 
     packaging {
+        jniLibs.useLegacyPackaging = true
         resources.excludes += setOf("META-INF/*.kotlin_module")
     }
 }

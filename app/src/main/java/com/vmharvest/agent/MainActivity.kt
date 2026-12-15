@@ -170,6 +170,7 @@ class MainActivity : Activity() {
         val engineButton = Ui.outlinedButton(this, "检查采集引擎更新") { engineUpdate.click() }
         engineUpdate = SoftwareUpdate(this, engineButton, UpdateComponent.CAPTURE_ENGINE)
         controls.add(Ui.buttonRow(this, update, engineButton))
+        controls.add(Ui.textButton(this, "本地运行组件") { LocalComponents.show(this) })
         Ui.addCard(page, controls)
 
         // 连接配置
@@ -301,6 +302,9 @@ class MainActivity : Activity() {
     @Deprecated("Activity uses the platform document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if(requestCode==LocalComponents.IMPORT_MODEL && resultCode==RESULT_OK) {
+            data?.data?.let { LocalComponents.import(this,it,::append) };return
+        }
         if (requestCode != REQ_CLASSIFIER || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         val models = ScreenshotClassifier.get(this)

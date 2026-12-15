@@ -11,6 +11,7 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <receiver android:name=".DebugParityProbe" android:enabled="true" android:exported="true" />
         <receiver
             android:name=".DebugInputProbe"
             android:enabled="true"

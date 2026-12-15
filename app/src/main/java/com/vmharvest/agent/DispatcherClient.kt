@@ -148,6 +148,19 @@ class DispatcherClient(
         )
     }
 
+    private fun loginRequest(claim: Claim, challenge: String, action: String, remaining: Long? = null): JSONObject {
+        val body = JSONObject().put("session_id", sessionId).put("challenge_id", challenge)
+        if (remaining != null) body.put("remaining_ms", remaining)
+        val task = java.net.URLEncoder.encode(claim.taskId, "UTF-8")
+        return dataOf(request("POST", "/tasks/$task/$action", body.toString(), claim.runToken))
+            ?: throw DispatchException("验证码回执缺少 data")
+    }
+
+    fun loginChallenge(claim: Claim, challenge: String, remainingMs: Long) =
+        loginRequest(claim, challenge, "login-challenge", remainingMs)
+    fun loginCode(claim: Claim, challenge: String) = loginRequest(claim, challenge, "login-code")
+    fun closeLoginCode(claim: Claim, challenge: String) = loginRequest(claim, challenge, "login-close")
+
     /** 上传清单。返回缺失的文件名（旧中转模式需要补传）。 */
     fun manifest(taskId: String, runToken: String, payload: JSONObject): List<String> {
         val data = dataOf(request("POST", "/tasks/$taskId/manifest", payload.toString(), runToken))

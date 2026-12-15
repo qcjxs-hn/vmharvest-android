@@ -100,7 +100,7 @@ class ScriptLibrary(private val store: ScriptStore, private val prefs: SharedPre
      *
      * @return 解析好的脚本，或失败原因
      */
-    data class Loaded(val script: Script, val json: JSONObject)
+    data class Loaded(val script: Script, val json: JSONObject, val pythonSource: String? = null)
 
     fun selectAndLoad(taskConfig: JSONObject, expectedId: Int): Pair<Selection, Loaded> =
         synchronized(store.ioLock) {
@@ -134,8 +134,16 @@ class ScriptLibrary(private val store: ScriptStore, private val prefs: SharedPre
                 keymapText = store.sidecar("keymap.$gameKey.json"),
             )
             require(selection.name in script.flowNames()) { "脚本 $gameKey 中没有流程 ${selection.name}" }
-            require(script.stepsOf(selection.name).isNotEmpty()) { "流程 ${selection.name} 没有可执行的 JSON 步骤" }
-            Loaded(script, json)
+            val manifest = File(root, ".manifest").takeIf { it.isFile }?.let { JSONObject(it.readText()) }
+            if (PythonFlowPackage.descriptors(json).length() > 0) {
+                val relative = if (extraText == null) "flow.json" else "flows/${selection.name}.json"
+                require(manifest?.optString(relative) == DispatcherClient.sha256(text.toByteArray(Charsets.UTF_8))) {
+                    "Python 流程主文件与发布清单不符"
+                }
+            }
+            val python = PythonFlowPackage.verify(root, json, manifest, selection.name)
+            require(python != null || script.stepsOf(selection.name).isNotEmpty()) { "流程 ${selection.name} 没有可执行的 JSON 步骤" }
+            Loaded(script, json, python)
         }
     }
 }

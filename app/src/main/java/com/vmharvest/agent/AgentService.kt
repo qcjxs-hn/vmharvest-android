@@ -343,7 +343,7 @@ class AgentService : Service() {
                     stopping -> "failed" to "service_stopped"
                     !delivery.started.createNewFile() -> "failed" to "capture_interrupted"
                     else -> try {
-                        val result = captureClaim(claim, delivery, ::heartbeat) { stopping || cancel.cancelled }
+                        val result = captureClaim(client, claim, delivery, ::heartbeat) { stopping || cancel.cancelled }
                         result.status to result.reason
                     } catch (e: Exception) {
                         emit("任务中断：${e.javaClass.simpleName} ${e.message.orEmpty().take(160)}")
@@ -369,6 +369,7 @@ class AgentService : Service() {
     }
 
     private fun captureClaim(
+        client: DispatcherClient,
         claim: DispatcherClient.Claim,
         delivery: ClaimDelivery,
         reportStage: (String) -> Boolean,
@@ -380,6 +381,8 @@ class AgentService : Service() {
         val (selection, loaded) = library.selectAndLoad(claim.config, claim.gameId)
         emit("脚本选择：$key / ${selection.name}（${selection.source}）")
         val script = loaded.script
+        if(loaded.pythonSource!=null) require(packageManager.checkSignatures(packageName,"com.vmharvest.pythonruntime")==
+            android.content.pm.PackageManager.SIGNATURE_MATCH) { "请先安装同签名的 Python 运行时 APK" }
 
         // 2) 跑引擎
         // 输入通道按脚本 input.mode 选：shell / uinput / sendevent / auto，
@@ -392,6 +395,10 @@ class AgentService : Service() {
             inputChannels = inputs,
             log = { emit("  $it") },
         )
+        val codes = LoginCodeChannel(claim, client,
+            { com.vmharvest.agent.engine.checkCaptureActive(cancelled) },
+            { com.vmharvest.agent.engine.waitForCapture(it, cancelled) })
+        val fieldsSnapshot = com.vmharvest.agent.engine.TaskFields.from(claim.config, loaded.json, codes::current)
         val review = if (appConfig.classifyBusinessScreenshots) CaptureImageReview.open(this, ::emit) else null
         return try {
         review.use {
@@ -406,7 +413,22 @@ class AgentService : Service() {
             val fields = ResultOcr(loaded.json.optJSONArray("result_ocr"), recognizer)
             CaptureEngine(
                 decisions = delivery.decisions,
+                reviewFailure = if(appConfig.localAiOnFailure) { session ->
+                    val analysis=LocalModel(this,cancelled).use { it.analyze(session.screencap(),
+                        "描述阻碍采集的提示或弹窗，列出可见按钮。不要执行或建议账号、交易、支付操作。") }
+                    File(delivery.photos,"local-analysis.json").writeText(org.json.JSONObject().put("analysis",analysis).toString())
+                    emit("本地异常分析已保存")
+                } else null,
+                recordProperty = { rule,value -> delivery.recordField(rule,value,File(delivery.photos,".live-property")) },
                 script = script,
+                taskFields = fieldsSnapshot,
+                awaitCode = codes::await,
+                python = loaded.pythonSource?.let { source -> { session ->
+                    PythonCollector(this, source, selection.name, claim.captureOptions, session,
+                        delivery.photos, { name, category, step, group ->
+                            delivery.record(name, category, step, group); fields.onImage(name, delivery)
+                        }, { emit("  $it") }, delivery.decisions).run()
+                } },
                 channel = channel,
                 root = rootShell,
                 ocr = recognizer,
@@ -417,8 +439,8 @@ class AgentService : Service() {
                 businessMenu = { hints ->
                     BusinessMenu.execute(this, rootShell, script.game.packageName, hints, claim.config, claim.captureOptions, cancelled)
                 },
-                onShot = { name, category, step ->
-                    delivery.record(name, category, step)
+                onShot = { name, category, step, group ->
+                    delivery.record(name, category, step, group)
                     fields.onImage(name, delivery)
                     if (review != null && delivery.isSelectedImage(name)) review.offer(File(delivery.photos, name))
                 },
@@ -432,6 +454,7 @@ class AgentService : Service() {
             }
         }
         } finally {
+            codes.close()
             runCatching { channel.close() }
                 .onFailure { emit("释放输入通道失败：${it.javaClass.simpleName}") }
         }

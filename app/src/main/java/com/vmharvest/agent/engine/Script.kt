@@ -54,6 +54,9 @@ class Script private constructor(
     val inputMode: InputMode = InputMode.AUTO,
     val paceLevel: Int = 0,
     val interaction: Interaction = Interaction(),
+    val speed: SpeedSpec = SpeedSpec(),
+    private val declaredFlow: String = "",
+
 ) {
 
     /** 各段数据分别来自哪个文件。 */
@@ -127,6 +130,8 @@ class Script private constructor(
             "wait" to setOf("seconds"),
             "key" to setOf("key", "after_wait"),
             "input" to setOf("value", "timeout", "after_wait"),
+            "scan_tap" to setOf("text", "region", "score_min", "contains", "timeout", "after_wait", "offset"),
+            "wait_code" to setOf("timeout"),
             "input_by_ocr" to setOf(
                 "text", "region", "score_min", "contains", "timeout", "after_wait", "offset", "value",
             ),
@@ -159,13 +164,14 @@ class Script private constructor(
                 }
             }
 
+            val python = com.vmharvest.agent.PythonFlowPackage.descriptors(root)
+            val display = root.optJSONObject("flows") ?: JSONObject().also { root.put("flows", it) }
+            python.keys().forEach { key -> if (!display.has(key)) display.put(key, JSONObject().put("blocks", JSONArray())) }
             val blocks = mutableMapOf<String, BlockDef>()
             root.optJSONObject("blocks")?.let { obj ->
                 obj.keys().asSequence().toList().forEach { key ->
                     val item = obj.optJSONObject(key) ?: return@forEach
-                    runCatching { BlockDef.parse(key, item) }
-                        .onSuccess { blocks[key] = it }
-                        .onFailure { Log.w(TAG, "积木 $key 解析失败，已跳过", it) }
+                    blocks[key] = BlockDef.parse(key, item)
                 }
             }
 
@@ -237,6 +243,8 @@ class Script private constructor(
                 inputMode = parseInputMode(root),
                 paceLevel = parsePaceLevel(root),
                 interaction = Interaction.parse(root.optJSONObject("input")),
+                speed = SpeedSpec.parse(root.opt("speed")),
+                declaredFlow = root.optString("flow").trim(),
             )
         }
 
@@ -365,11 +373,14 @@ class Script private constructor(
     /**
      * 默认流程。
      *
-     * 与桌面版不同：这里**只认 `full`**，没有 `full` 就返回空串。
-     * 不能"随便拿第一个"——studio 里存着 `flow` / `flow_2` 这种草稿流程，
-     * 随手跑到草稿上会点错地方。没有 `full` 应当由调用方明确报错。
+     * 显式 flow 优先，其次 full；不自动执行第一个草稿流程。
+     * 声明不存在的默认流程会报错，不静默改跑其它流程。
      */
-    fun defaultFlowName(): String = if (flows.containsKey("full")) "full" else ""
+    fun defaultFlowName(): String = when {
+        declaredFlow.isNotEmpty() -> declaredFlow.also { require(it in flows) { "默认流程不存在：$it" } }
+        flows.containsKey("full") -> "full"
+        else -> ""
+    }
 
     /**
      * 把流程展开成扁平的步骤列表。
@@ -439,6 +450,7 @@ class Script private constructor(
         require(call.fallbackText.isEmpty() || tapIndex >= 0) { "备用文字需要 OCR 点击步骤" }
         val configured = body.mapIndexed { index, step ->
             step.copy(
+                dynamicField = call.dynamicField.ifBlank { step.dynamicField },
                 whenMatch = if (index == 0) call.whenMatch ?: step.whenMatch else step.whenMatch,
                 unless = call.unless.takeIf { call.attempts == 1 } ?: step.unless,
                 fallbackText = if (index == tapIndex) call.fallbackText.ifBlank { step.fallbackText } else step.fallbackText,
@@ -629,7 +641,7 @@ class Script private constructor(
                 step.copy(match = match.copy(contains = value as? Boolean ?: return null))
             }
             "timeout" -> step.copy(timeout = (value as? Number)?.toDouble() ?: return null)
-            "after_wait" -> step.copy(afterWait = (value as? Number)?.toDouble() ?: return null)
+            "after_wait" -> step.copy(afterWait = (value as? Number)?.toDouble() ?: return null, explicitAfterWait = true)
             "duration_ms" -> step.copy(durationMs = (value as? Number)?.toInt() ?: return null)
             "stage" -> step.copy(stage = value as? String ?: return null)
             "stage_route" -> step.copy(stageRoute = value as? String ?: return null)
@@ -669,8 +681,8 @@ class Script private constructor(
         companion object {
             fun parse(name: String, json: JSONObject): BlockDef {
                 val stepsArr = json.optJSONArray("steps")
-                val steps = if (stepsArr == null) emptyList() else (0 until stepsArr.length()).mapNotNull { i ->
-                    stepsArr.optJSONObject(i)?.let { runCatching { Step.parse(it) }.getOrNull() }
+                val steps = if (stepsArr == null) emptyList() else (0 until stepsArr.length()).map { i ->
+                    Step.parse(stepsArr.getJSONObject(i))
                 }
                 return BlockDef(
                     name = name,
@@ -725,6 +737,7 @@ class Script private constructor(
         val attempts: Int = 1,
         val imageGroup: String = "",
         val fallbackText: String = "",
+        val dynamicField: String = "",
     ) {
         companion object {
             fun parse(raw: Any?): List<FlowItem> = when (raw) {
@@ -744,6 +757,7 @@ class Script private constructor(
                             attempts = raw.optInt("attempts", 1),
                             imageGroup = raw.optString("image_group").trim(),
                             fallbackText = raw.optString("fallback_text").trim(),
+                            dynamicField = raw.optJSONObject("dynamic")?.optString("field").orEmpty(),
                         ),
                     )
                 }

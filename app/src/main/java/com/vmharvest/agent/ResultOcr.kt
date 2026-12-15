@@ -13,27 +13,43 @@ internal class ResultOcr(private val rules: JSONArray?, private val ocr: OcrEngi
         val fields = rules ?: return
         for (i in 0 until fields.length()) {
             val rule = fields.getJSONObject(i)
-            val sources = rule.getString("source").split(';').map { it.trim() }
-            if (sources.none { pattern ->
-                pattern == name || ("{n}" in pattern && Regex(pattern.split("{n}")
-                    .joinToString("[0-9]+") { Regex.escape(it) }).matches(name))
-            }) continue
+            val fallbacks = rule.optJSONArray("fallbackSources")
+            val ranked = (fallbacks?.length() ?: 0) > 0
             val file = File(delivery.photos, name)
-            require(file.canonicalFile.toPath().startsWith(delivery.photos.canonicalFile.toPath()))
             val items = rule.optJSONObject("items")
-            val values = mutableListOf<String>()
-            val failed = mutableListOf<String>()
-            val problem = runCatching { read(rule, file, items, values, failed) }.exceptionOrNull()
-            if (items != null || sources.size > 1 || "{n}" in sources.first()) {
+            var firstMiss: Page? = null
+            for (rank in 0..(fallbacks?.length() ?: 0)) {
+                val candidate = if (rank == 0) rule else fallbacks!!.getJSONObject(rank - 1)
+                val sources = candidate.getString("source").split(';').map { it.trim() }
+                if (sources.none { pattern ->
+                    pattern == name || ("{n}" in pattern && Regex(pattern.split("{n}")
+                        .joinToString("[0-9]+") { Regex.escape(it) }).matches(name))
+                }) continue
+                require(file.canonicalFile.toPath().startsWith(delivery.photos.canonicalFile.toPath()))
+                val values = mutableListOf<String>()
+                val failed = mutableListOf<String>()
+                val problem = runCatching { read(rule, candidate, file, items, values, failed) }.exceptionOrNull()
                 val message = when {
                     problem != null -> "OCR 字段读取失败（" + problem.javaClass.simpleName + "）"
                     failed.isNotEmpty() -> "未读出行,列 " + failed.joinToString(" / ")
                     else -> null
                 }
-                delivery.recordPage(rule, name, values, message, file)
-            } else delivery.recordField(rule, values.singleOrNull(), file)
+                if (ranked && values.isEmpty() && !(items?.optString("aggregate") == "count" && message == null)) {
+                    if (firstMiss == null) firstMiss = Page(rank, message)
+                    continue
+                }
+                if (ranked || rule.optBoolean("returnEmpty", false) || items != null ||
+                    sources.size > 1 || "{n}" in sources.first()) {
+                    delivery.recordPage(rule, name, values, message, file, if (ranked) rank else null)
+                } else delivery.recordField(rule, values.singleOrNull(), file)
+                firstMiss = null
+                break
+            }
+            firstMiss?.let { delivery.recordPage(rule, name, emptyList(), it.message, file, it.rank) }
         }
     }
+
+    private data class Page(val rank: Int, val message: String?)
 
     private data class Area(val left: Int, val top: Int, val right: Int, val bottom: Int) {
         val w get() = right - left
@@ -52,6 +68,21 @@ internal class ResultOcr(private val rules: JSONArray?, private val ocr: OcrEngi
 
     private fun matches(image: Bitmap, cell: Area, filter: JSONObject): Boolean {
         val a = cell.within(filter.optJSONArray("box"))
+        if (filter.getString("type") == "text") {
+            fun normalized(s: String) = Normalizer.normalize(s, Normalizer.Form.NFKC)
+                .lowercase(java.util.Locale.ROOT).filterNot { it.isWhitespace() }
+            val actual = normalized(readArea(image, a, "text").orEmpty())
+            val raw = filter.getJSONArray("terms")
+            val terms = (0 until raw.length()).map { normalized(raw.getString(it)) }
+            if (actual.isEmpty() || terms.isEmpty() || terms.any { it.isEmpty() }) return false
+            return when (filter.optString("match", "contains")) {
+                "exact" -> actual in terms
+                "all_words" -> terms.all { it in actual }
+                "none" -> terms.none { it in actual }
+                "contains" -> terms.any { it in actual }
+                else -> error("未知文字条件")
+            }
+        }
         val tol = filter.getInt("tolerance")
         val shifts = intArrayOf(16, 8, 0)
         if (filter.getString("type") == "icon") {
@@ -83,11 +114,11 @@ internal class ResultOcr(private val rules: JSONArray?, private val ocr: OcrEngi
         return false
     }
 
-    private fun read(rule: JSONObject, file: File, items: JSONObject?, values: MutableList<String>, failed: MutableList<String>) {
+    private fun read(rule: JSONObject, candidate: JSONObject, file: File, items: JSONObject?, values: MutableList<String>, failed: MutableList<String>) {
         val image = requireNotNull(BitmapFactory.decodeFile(file.path))
         try {
             val ref = rule.optJSONArray("reference")
-            val area = Area(0, 0, image.width, image.height).within(rule.optJSONArray("region"),
+            val area = Area(0, 0, image.width, image.height).within(candidate.optJSONArray("region"),
                 ref?.getLong(0) ?: image.width.toLong(), ref?.getLong(1) ?: image.height.toLong())
             val rows = items?.optInt("rows", 1) ?: 1
             val cols = items?.optInt("columns", 1) ?: 1
@@ -96,29 +127,24 @@ internal class ResultOcr(private val rules: JSONArray?, private val ocr: OcrEngi
             for (y in 0 until rows) for (x in 0 until cols) {
                 val cell = Area(area.left+x*area.w/cols, area.top+y*area.h/rows,
                     area.left+(x+1)*area.w/cols, area.top+(y+1)*area.h/rows)
-                if (filters != null && filters.length() > 0) {
-                    val indices = 0 until filters.length()
-                    val test = { i: Int -> matches(image, cell, filters.getJSONObject(i)) }
-                    val pass = if (items.optString("combine") == "all") indices.all(test) else indices.any(test)
-                    if (!pass) continue
-                }
-                if (items?.optString("aggregate") == "count") {
-                    values.add("1")
-                    continue
-                }
-                val a = cell.within(items?.optJSONArray("textBox"))
-                val value = runCatching {
-                    val crop = Bitmap.createBitmap(image, a.left, a.top, a.w, a.h)
-                    try {
-                        val png = ByteArrayOutputStream().use {
-                            check(crop.compress(Bitmap.CompressFormat.PNG, 100, it))
-                            it.toByteArray()
-                        }
-                        recognize(rule, png)
-                    } finally {
-                        if (crop !== image) crop.recycle()
+                val value = try {
+                    if (filters != null && filters.length() > 0) {
+                        val indices = 0 until filters.length()
+                        val test = { i: Int -> matches(image, cell, filters.getJSONObject(i)) }
+                        val pass = if (items.optString("combine") == "all") indices.all(test) else indices.any(test)
+                        if (!pass) continue
                     }
-                }.getOrNull()
+                    if (items?.optString("aggregate") == "count") {
+                        values.add("1")
+                        continue
+                    }
+                    val boxes = items?.optJSONArray("textBoxes")
+                    val kind = rule.optString("kind", "text")
+                    if (boxes == null || boxes.length() == 0) readArea(image, cell.within(items?.optJSONArray("textBox")), kind)
+                    else (0 until boxes.length()).joinToString(items.optString("separator", " · ")) {
+                        requireNotNull(readArea(image, cell.within(requireNotNull(boxes.optJSONArray(it))), kind))
+                    }
+                } catch (e: Exception) { null }
                 if (value == null) failed.add((y+1).toString()+","+(x+1)) else values.add(value)
             }
         } finally {
@@ -126,9 +152,22 @@ internal class ResultOcr(private val rules: JSONArray?, private val ocr: OcrEngi
         }
     }
 
-    private fun recognize(rule: JSONObject, png: ByteArray): String? {
+    private fun readArea(image: Bitmap, area: Area, kind: String): String? {
+        val crop = Bitmap.createBitmap(image, area.left, area.top, area.w, area.h)
+        try {
+            val png = ByteArrayOutputStream().use {
+                check(crop.compress(Bitmap.CompressFormat.PNG, 100, it))
+                it.toByteArray()
+            }
+            return recognize(kind, png)
+        } finally {
+            if (crop !== image) crop.recycle()
+        }
+    }
+
+    private fun recognize(kind: String, png: ByteArray): String? {
         val blocks = ocr.recognize(png).sortedWith(compareBy({ it.top }, { it.left }))
-        if (rule.optString("kind") != "integer")
+        if (kind != "integer")
             return blocks.map { it.text.trim() }.filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }
         val integer = Regex("[-+]?[0-9]+")
         for (block in blocks) {

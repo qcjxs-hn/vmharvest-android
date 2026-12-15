@@ -139,7 +139,8 @@ class UpdateClient(
                 }
                 // 模型文件不进脚本 staging：它们落在 <app 私有目录>/models/
                 if (isModelPath(path)) continue
-                if (!path.endsWith(".json") && !path.endsWith(".png")) {
+                if (!path.endsWith(".json") && !path.endsWith(".png") &&
+                    !path.matches(Regex("python_flows/[a-z][a-z0-9_]{0,47}\\.py"))) {
                     if (required) return Result(Outcome.FAILED, errorCode = "schema_unsupported",
                         message = "Android 普通流程不支持文件 $path")
                     continue
@@ -182,6 +183,7 @@ class UpdateClient(
             try {
                 val main = JSONObject(File(staging, "flow.json").readText())
                 val game = GameScripts.describe(gameKey, main)
+                PythonFlowPackage.verify(staging, main, manifest)
                 File(staging, "flows").listFiles().orEmpty().filter { it.extension == "json" }.forEach {
                     require(GameScripts.describe(gameKey, JSONObject(it.readText())) == game) {
                         "附属流程 ${it.name} 的游戏目标不一致"

@@ -22,3 +22,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "vmharvest-agent"
 include(":app")
+
+// Optional separately installed CPython worker; the Agent APK does not depend on it.
+if (providers.gradleProperty("pythonRuntime").isPresent) include(":python-runtime")

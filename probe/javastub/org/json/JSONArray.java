@@ -13,6 +13,8 @@ public class JSONArray {
 
     public JSONArray() { this.values = new ArrayList<>(); }
 
+    public JSONArray(String json) { this.values = new JSONObject("{\"items\":" + json + "}").getJSONArray("items").values; }
+
     JSONArray(List<Object> values) { this.values = values; }
 
     public JSONArray(java.util.Collection<?> values) { this.values = new ArrayList<>(values); }

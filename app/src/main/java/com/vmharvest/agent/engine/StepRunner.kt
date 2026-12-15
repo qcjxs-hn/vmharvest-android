@@ -26,13 +26,16 @@ class StepRunner(
     private val guard: FailureGuard? = null,
     /** `relaunch` 动作要的执行器，由引擎注入（它才知道怎么拉起游戏）。 */
     private val relaunch: (() -> Unit)? = null,
-    private val onShot: (String, String, String) -> Unit = { _, _, _ -> },
+    private val onShot: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     private val decisions: com.vmharvest.agent.CaptureDecisions = com.vmharvest.agent.CaptureDecisions(),
     private val reportStage: ((String) -> Boolean)? = null,
     private val checkpointRoot: File = File(outputDir, ".progress"),
     private val flowLoader: ((String) -> List<Step>)? = null,
     private val flowStack: List<String> = emptyList(),
+    private val collageDir: File = outputDir,
     private val collectionVariables: MutableMap<String,String> = mutableMapOf(),
+    private val taskFields: TaskFields = TaskFields(),
+    private val awaitCode: ((Double) -> Boolean)? = null,
 ) {
 
     companion object {
@@ -66,7 +69,7 @@ class StepRunner(
     private fun recordShot(name: String, file: File, step: Step) {
         shots[name] = file
         shotCategories[name] = step.imageGroup.ifBlank { step.category }
-        onShot(name, step.category, listOf(step.imageGroup, step.originBlock, step.name).joinToString(" "))
+        onShot(name, step.category, listOf(step.imageGroup, step.originBlock, step.name).joinToString(" "), step.imageGroup)
     }
 
     /** 最近几帧的画面指纹，判定 frozen 用。 */
@@ -77,13 +80,14 @@ class StepRunner(
     private var pageTarget = ""
     private var targets = emptyMap<String, Int>()
     private val collection by lazy {
-        CollectionOps(session, outputDir, checkpointRoot, decisions, ::recordShot, collectionVariables) { key, dir ->
+        CollectionOps(session, outputDir, checkpointRoot, decisions, ::recordShot, collectionVariables, taskFields) { key, dir ->
             require(key !in flowStack && flowStack.size < 8) { "子流程循环或嵌套过深 $key" }
             val steps = requireNotNull(flowLoader) { "缺少子流程库" }(key)
             require(steps.isNotEmpty()) { "子流程没有可执行的积木 $key" }
             val runner = StepRunner(session, dir, log, decisions=decisions, reportStage=reportStage,
                 checkpointRoot=checkpointRoot,flowLoader=flowLoader,flowStack=flowStack+key,
-                collectionVariables=collectionVariables)
+                collectionVariables=collectionVariables,collageDir=collageDir,
+                taskFields=taskFields,awaitCode=awaitCode)
             val failure = runner.run(steps).firstOrNull { !it.ok && !it.skipped }
             require(failure == null) { "子流程 $key / " + failure?.reason }
             runner.shots.mapValues { (name,file) -> file to runner.shotCategories[name].orEmpty() }
@@ -166,7 +170,7 @@ class StepRunner(
         indexOf: Map<String, Int>,
         jumpUsed: MutableMap<Pair<String, String>, Int>,
     ): Int? {
-        if (step.action == "identify_page") {
+        if (step.action in CollectionOps.actions) {
             if (pageTarget.isEmpty()) return null
             return indexOf[pageTarget]
         }
@@ -271,7 +275,10 @@ class StepRunner(
         if (blocks.isEmpty()) "size:${png.size}"
         else blocks.map { "${it.text}@${it.left / 40},${it.top / 40}" }.sorted().joinToString("|")
 
-    private fun runOne(original: Step): Outcome {
+    private fun runOne(raw: Step): Outcome {
+        val original = try { session.speed.apply(taskFields.apply(raw)) } catch (error: IllegalArgumentException) {
+            return Outcome(raw.name, false, reason = error.message.orEmpty())
+        }
         session.ensureRunning()
         val step = if (session.interaction.confirmScreen && original.expect == null && original.unless != null &&
             (original.action == "key" || original.action == "tap" && original.match?.by == "press"))
@@ -289,6 +296,10 @@ class StepRunner(
                 return Outcome(step.name, true, skipped = true, reason = "when_unmet")
             }
 
+            if (step.action == "image_collage") {
+                com.vmharvest.agent.ImageCollage.register(collageDir, requireNotNull(step.options))
+                return Outcome(step.name, true)
+            }
             if (step.action in CollectionOps.actions) {
                 pageTarget = collection.run(step).orEmpty()
                 require(pageTarget.isEmpty() || targets.containsKey(pageTarget)) { "页面出口未找到：$pageTarget" }
@@ -323,9 +334,29 @@ class StepRunner(
                     Outcome(step.name, true)
                 }
                 "input" -> {
-                    session.inputText(step.text)
+                    session.inputText(step.inputValue)
                     session.waitMs(ms(step.afterWait))
                     Outcome(step.name, true)
+                }
+                "wait_code" -> {
+                    val wait = awaitCode ?: return Outcome(step.name, false, reason = "验证码来源未配置")
+                    if (wait(step.timeout)) Outcome(step.name, true) else missing(step)
+                }
+                "input_by_ocr" -> {
+                    if (clearCovers()) return Outcome(step.name, false, reason = "covered_by_popup")
+                    val point = locate(step) ?: return missing(step)
+                    check(session.tap(point)) { "设备未接收输入框点击" }
+                    session.waitMs(ms(step.afterWait))
+                    session.inputText(step.inputValue)
+                    session.waitMs(ms(step.afterWait))
+                    if (step.expect != null && !checkExpected(step, step.expect))
+                        Outcome(step.name, false, reason = "输入后未出现预期画面") else Outcome(step.name, true)
+                }
+                "scan_tap" -> {
+                    val success = ScanTap.run(step, { session.observe() }, session::tap,
+                        { session.swipe(requireNotNull(step.fromPoint), requireNotNull(step.toPoint), step.durationMs) },
+                        session::waitMs, session::ensureRunning)
+                    if (success) Outcome(step.name, true) else missing(step)
                 }
                 "key" -> {
                     val sent = session.key(step.key.ifBlank { "back" })
@@ -705,7 +736,7 @@ class StepRunner(
                 }
             }
             if (attempts > step.retries || System.currentTimeMillis() >= deadline) return null
-            session.waitMs(1000)
+            session.waitMs(ms(session.speed.missingWait))
         }
     }
 
